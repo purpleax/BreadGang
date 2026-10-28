@@ -319,6 +319,15 @@ def api_skip():
     return jsonify(ok=True)
 
 
+@app.post("/api/reset")
+def api_reset():
+    keys = [k for k in request.json.get("keys", []) if k in ENGINE.state["catalog"]]
+    busy = set(ENGINE.queued_keys())
+    keys = [k for k in keys if k not in busy]  # leave anything downloading or queued alone
+    n = sync.reset_episodes(ENGINE.state, keys, bool(request.json.get("delete_files", False)))
+    return jsonify(ok=True, reset=n)
+
+
 @app.post("/api/cancel")
 def api_cancel():
     ENGINE.cancel()

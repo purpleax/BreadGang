@@ -15,6 +15,7 @@ and from the command line for one-off runs (RUN_ONCE=1, DRY_RUN=1).
 """
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import logging
@@ -76,7 +77,7 @@ SETTINGS_SCHEMA: list[dict] = [
     dict(key="DAILY_TIMES", type="str", default="06:00", group="Schedule", label="Times of day",
          help="24-hour times, comma separated, e.g. 06:00, 18:30"),
     dict(key="TZ", type="str", default="UTC", group="Schedule", label="Time zone",
-         help="For the times above, e.g. Australia/Brisbane"),
+         help="For the times above and for turning Dropbox times into dates, e.g. Australia/Brisbane"),
     dict(key="AUTO_DOWNLOAD", type="bool", default=True, group="Schedule", label="Download new episodes automatically",
          help="Off: checks only list new episodes here for you to pick."),
     dict(key="MAX_DOWNLOADS_PER_RUN", type="int", default=0, group="Schedule", label="Most downloads per check",
@@ -85,6 +86,10 @@ SETTINGS_SCHEMA: list[dict] = [
          help="Optional folder inside the download folder. Blank saves straight into it."),
     dict(key="FILENAME_TEMPLATE", type="str", default="{year}-{month}-{day}-{show} - {title}", group="Files",
          label="File name", help="Fields: {year} {month} {day} {date} {show} {title}. The date is the post's publish date."),
+    dict(key="DATE_SOURCE", type="choice", default="dropbox", group="Files", label="Episode date",
+         choices=[["dropbox", "When the video was added to Dropbox"], ["post", "When the post was published"]],
+         help="The Archives post (and reposts) went up long after their videos, so the Dropbox date "
+              "is the real one. Falls back to the post date if Dropbox shows none."),
     dict(key="SHOW_NAME", type="str", default="Bread Gang Uncut", group="Files", label="Show name",
          help="Used for {show} in the file name."),
     dict(key="VIDEO_EXTS", type="str", default=".mp4,.mov,.mkv,.m4v,.avi", group="Files", label="Video file types"),
@@ -212,7 +217,7 @@ def apply_settings(values: dict) -> None:
     """Make `values` the settings the engine uses. Call between jobs, not during one."""
     global START_URL, SITE_EMAIL, SITE_PASSWORD, SHOW_NAME, FOLLOW_LINKS, MAX_DOWNLOADS, DEBUG_DUMP
     global RECHECK_FOLDERS, RESCAN_POSTS, DOWNLOAD_CONNECTIONS, CHUNK_BYTES, PUID, PGID, VIDEO_EXTS
-    global FILENAME_TEMPLATE, DOWNLOAD_SUBFOLDER, SETTINGS
+    global FILENAME_TEMPLATE, DOWNLOAD_SUBFOLDER, SETTINGS, DATE_SOURCE, TIMEZONE
     SETTINGS = dict(values)
     START_URL = values["START_URL"]
     SITE_EMAIL = values["SITE_EMAIL"]
@@ -230,6 +235,12 @@ def apply_settings(values: dict) -> None:
     VIDEO_EXTS = tuple(x.strip().lower() for x in values["VIDEO_EXTS"].split(",") if x.strip())
     FILENAME_TEMPLATE = values["FILENAME_TEMPLATE"]
     DOWNLOAD_SUBFOLDER = values["DOWNLOAD_SUBFOLDER"].strip().strip("/")
+    DATE_SOURCE = values["DATE_SOURCE"]
+    from zoneinfo import ZoneInfo
+    try:
+        TIMEZONE = ZoneInfo(values["TZ"] or "UTC")
+    except Exception:
+        TIMEZONE = timezone.utc
 
 
 apply_settings(load_settings())
@@ -814,6 +825,83 @@ GENERIC_FOLDER_RE = re.compile(
 MAX_FOLDER_DEPTH = 4
 
 
+# The folder page embeds its listing as base64-encoded protobuf. Each entry
+# is a message with the file name in field 3 and the time it was added or
+# last modified, in Unix seconds, in field 8 (what Dropbox shows as
+# "Modified"). There is no schema to go by, so this only accepts entries that
+# have a text name and a plausible timestamp, and the caller falls back to
+# the post date when a file has none.
+_B64_BLOB_RE = re.compile(r"[A-Za-z0-9+/_-]{200,}={0,2}")
+
+
+def _pb_varint(b: bytes, i: int) -> tuple[int, int]:
+    result = shift = 0
+    while True:
+        c = b[i]
+        i += 1
+        result |= (c & 0x7F) << shift
+        shift += 7
+        if not c & 0x80:
+            return result, i
+
+
+def _pb_message(b: bytes) -> dict[int, list]:
+    out: dict[int, list] = {}
+    i = 0
+    while i < len(b):
+        key, i = _pb_varint(b, i)
+        field, wire = key >> 3, key & 7
+        if field == 0:
+            raise ValueError("not protobuf")
+        if wire == 0:
+            v, i = _pb_varint(b, i)
+        elif wire == 1:
+            v, i = b[i:i + 8], i + 8
+        elif wire == 5:
+            v, i = b[i:i + 4], i + 4
+        elif wire == 2:
+            n, i = _pb_varint(b, i)
+            v, i = b[i:i + n], i + n
+            if i > len(b):
+                raise ValueError("truncated")
+        else:
+            raise ValueError("bad wire type")
+        out.setdefault(field, []).append(v)
+    return out
+
+
+def _pb_entries(b: bytes, found: dict[str, int], depth: int = 0) -> None:
+    try:
+        m = _pb_message(b)
+    except (ValueError, IndexError):
+        return
+    name, ts = (m.get(3) or [None])[0], (m.get(8) or [None])[0]
+    if isinstance(name, bytes) and isinstance(ts, int) and 1_200_000_000 < ts < 2_000_000_000:
+        try:
+            found.setdefault(" ".join(name.decode("utf-8").split()), ts)  # as the page shows it
+        except UnicodeDecodeError:
+            pass
+    if depth < 8:
+        for values in m.values():
+            for v in values:
+                if isinstance(v, bytes) and len(v) > 4:
+                    _pb_entries(v, found, depth + 1)
+
+
+def dropbox_file_times(html: str) -> dict[str, int]:
+    """File name (whitespace collapsed, as rendered) -> modified time (Unix
+    seconds), from a Dropbox folder page's HTML."""
+    found: dict[str, int] = {}
+    for m in _B64_BLOB_RE.finditer(html):
+        s = m.group(0).replace("-", "+").replace("_", "/")
+        try:
+            raw = base64.b64decode(s + "=" * (-len(s) % 4))
+        except ValueError:
+            continue
+        _pb_entries(raw, found)
+    return found
+
+
 def _dbx_folder_path(url: str) -> tuple[str, list[str]]:
     """(share id, folder path inside the share) of a Dropbox folder link.
     Links look like /scl/fo/<share id>/<item hash>[/Sub Folder[/Nested]], and
@@ -859,7 +947,12 @@ def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None =
     if key in seen:
         return []
     seen.add(key)
-    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    response = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    try:
+        times = dropbox_file_times(response.text()) if response else {}
+    except Exception as e:
+        LOG.debug("Could not read file dates from %s: %s", url, e)
+        times = {}
     rows_or_empty = page.locator('a[href*="/scl/fo/"]').or_(page.get_by_text(re.compile(r"this folder is empty", re.I)))
     try:
         rows_or_empty.first.wait_for(state="visible", timeout=25000)
@@ -877,7 +970,8 @@ def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None =
             continue
         name = row["text"]
         if is_video_name(name) or Path(name).suffix.lower() == ".zip":
-            files.append({"url": href, "name": name, "folder": label})
+            files.append({"url": href, "name": name, "folder": label,
+                          "modified_ts": times.get(" ".join(name.split()))})
         elif Path(name).suffix.lower() in OTHER_FILE_EXTS:
             continue
         elif dropbox_kind(href) == "folder" and _is_child_folder(url, href):
@@ -904,6 +998,8 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
     # Keep one item per file, preferring the folder with the fewest files
     # (the most specific post), then the better title, then the first found.
     candidates: dict[str, tuple[tuple[int, int, int], dict]] = {}
+    # Folders listed before file dates were read are opened once more for them.
+    recheck = RECHECK_FOLDERS or not state.get("file_dates_read")
 
     def offer(key: str, n_files: int, order: int, item: dict) -> None:
         rank = (n_files, -item.get("quality", 0), order)
@@ -917,7 +1013,7 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
             continue
         known = state["folders"].get(link["key"])
         done = set(state["items"]) | set(state.get("ignored", []))
-        if known and not RECHECK_FOLDERS and known.get("file_keys") \
+        if known and not recheck and known.get("file_keys") \
                 and all(k in done for k in known["file_keys"]):
             continue  # nothing new to do for this folder
         check_cancel()
@@ -939,6 +1035,7 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
                 title = sanitize(f"{title} - {Path(f['name']).stem}")
             offer(fkey, len(files), order, {**link, "key": fkey, "url": f["url"], "kind": "file", "title": title,
                                             "folder_key": link["key"], "remote_name": f["name"],
+                                            "modified_ts": f.get("modified_ts"),
                                             "folder_zip": f.get("folder_zip", False)})
         LOG.info("  %d video file(s): %s", len(files), ", ".join(f["name"] for f in files) or "-")
         state["folders"][link["key"]] = {
@@ -956,8 +1053,13 @@ def output_dir() -> Path:
 
 
 def episode_date(item: dict) -> str:
-    """The post's publish date, else the day the episode was first found."""
-    return item.get("date") or (item.get("found_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+    """By DATE_SOURCE: the day the video was added to Dropbox, or the post's
+    publish date; falling back to the other, then to the day it was found."""
+    dropbox = (datetime.fromtimestamp(item["modified_ts"], TIMEZONE).strftime("%Y-%m-%d")
+               if item.get("modified_ts") else None)
+    post = item.get("date")
+    first, second = (dropbox, post) if DATE_SOURCE == "dropbox" else (post, dropbox)
+    return first or second or (item.get("found_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
 
 
 def file_stem(item: dict, part: int = 0, template: str | None = None, show: str | None = None) -> str:
@@ -975,11 +1077,13 @@ def target_path(item: dict, ext: str, part: int = 0) -> Path:
     return output_dir() / f"{file_stem(item, part)}{ext}"
 
 
-def _free_name(path: Path) -> Path:
-    """`path`, or "name (2).ext" etc. if something else already has that name."""
+def _free_name(path: Path, taken: set[str]) -> Path:
+    """`path`, or "name (2).ext" etc. if another episode's file has that name.
+    A file there that no episode owns (e.g. one kept after a Reset) is replaced
+    when the new download finishes."""
     n = 2
     candidate = path
-    while candidate.exists() or candidate.with_name(candidate.name + ".part").exists():
+    while str(candidate) in taken:
         candidate = path.with_name(f"{path.stem} ({n}){path.suffix}")
         n += 1
     return candidate
@@ -1245,7 +1349,8 @@ def unzip_episode(zpath: Path, item: dict) -> list[Path]:
             raise RuntimeError(f"not enough disk space to unzip {zpath.name}: need {need/1e9:.1f} GB, "
                                f"{free/1e9:.1f} GB free; the zip is kept and the unzip is retried next run")
         for n, m in enumerate(videos, 1):
-            dest = _free_name(target_path(item, Path(m.filename).suffix.lower(), part=n if len(videos) > 1 else 0))
+            dest = _free_name(target_path(item, Path(m.filename).suffix.lower(), part=n if len(videos) > 1 else 0),
+                              item.get("taken", set()))
             tmp = dest.with_name(dest.name + ".part")
             LOG.info("Unzipping %s -> %s", m.filename, dest.name)
             progress = _Progress(dest.name, m.file_size or 1, 0)
@@ -1295,7 +1400,7 @@ def download(item: dict) -> list[Path]:
     dest = target_path(item, ext)
     resumable = dest.with_name(dest.name + ".part").exists() or (is_zip and dest.exists())
     if not resumable:
-        dest = _free_name(dest)  # another episode already has this name
+        dest = _free_name(dest, item.get("taken", set()))  # another episode already has this name
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
 
@@ -1357,6 +1462,37 @@ def _new_browser_context(p):
     return browser, context
 
 
+def reset_episodes(state: dict, keys: list[str], delete_files: bool) -> int:
+    """Make episodes look never downloaded: forget the download, any failure
+    and any skip. With delete_files, also delete their files (only ones inside
+    the download folder) and any partial download. Returns how many were reset."""
+    n = 0
+    with STATE_LOCK:
+        for key in keys:
+            if key not in state["catalog"]:
+                continue
+            rec = state["items"].pop(key, None)
+            state.get("errors", {}).pop(key, None)
+            state["ignored"] = [k for k in state.get("ignored", []) if k != key]
+            n += 1
+            if not delete_files:
+                continue
+            paths = [Path(f) for f in item_files(rec)] if rec else []
+            item = state["catalog"][key]
+            for ext in {Path(item.get("remote_name") or "x.mp4").suffix.lower() or ".mp4", ".mp4", ".zip"}:
+                base = target_path(item, ext)
+                paths += [base.with_name(base.name + ".part"), base.with_name(base.name + ".part.chunks")]
+                if ext == ".zip":
+                    paths.append(base)
+            for f in paths:
+                if MEDIA_DIR in f.parents and f.is_file():
+                    f.unlink()
+                    LOG.info("Deleted %s", f.relative_to(MEDIA_DIR))
+    save_state(state)
+    LOG.info("Reset %d episode(s)%s", n, " and deleted their files" if delete_files else "")
+    return n
+
+
 def pending_keys(state: dict) -> list[str]:
     """Episodes not downloaded and not skipped, oldest first."""
     with STATE_LOCK:
@@ -1396,14 +1532,16 @@ def run_scan(state: dict) -> list[str]:
             if entry is None:
                 entry = state["catalog"][it["key"]] = {"key": it["key"], "found_at": now}
                 added += 1
-            for k in ("url", "title", "date", "remote_name", "folder_zip", "source"):
+            for k in ("url", "title", "date", "remote_name", "folder_zip", "source", "modified_ts"):
                 if it.get(k) is not None:
                     entry[k] = it[k]
             if it["key"] in order:
                 entry["order"] = order[it["key"]]
         state["last_scan_at"] = now
+        state["file_dates_read"] = True
     if not DRY_RUN:
         save_state(state)
+        relocate_downloads(state)  # dates or titles may have changed
     new = pending_keys(state)
     LOG.info("Check finished: %d episode(s) on the site, %d not seen before, %d waiting to download",
              len(items), added, len(new))
@@ -1413,6 +1551,7 @@ def run_scan(state: dict) -> list[str]:
 def download_one(state: dict, key: str) -> bool:
     with STATE_LOCK:
         item = dict(state["catalog"][key])
+        item["taken"] = {f for k, rec in state["items"].items() if k != key for f in item_files(rec)}
     set_status(phase="downloading", message=item["title"], current=None, current_key=key)
     try:
         files = download(item)

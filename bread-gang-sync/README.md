@@ -6,13 +6,17 @@ Dropbox into one folder on your NAS:
 
 ```
 DOWNLOAD_PATH/
-├── 2026-04-29-Bread Gang Uncut - Aussie Roadtrip UNCUT.mp4
-├── 2026-04-29-Bread Gang Uncut - $20 vs $1000 Kuta, Bali extended.mp4
+├── 2024-11-30-Bread Gang Uncut - $20 vs $1000 Bangkok UNCUT.mp4
+├── 2025-02-10-Bread Gang Uncut - Bali Giveaway #2 results! + $3500 giveaway!.mp4
 ├── ...
 └── 2026-10-25-Bread Gang Uncut - JUZZYS MEDELLIN BACHELOR PARTY!.mp4
 ```
 
-The date is the post's publish date. The pattern can be changed in Settings.
+The date is when the video was added to Dropbox, as Dropbox shows it under
+"Modified", in your time zone (`TZ`). The Archives post and the "Hall of Fame"
+reposts went up long after their videos, so their post dates would be wrong.
+For new episodes the two dates match. Settings can switch to the post date,
+and the name pattern can be changed there too.
 
 ## The web UI
 
@@ -21,7 +25,9 @@ Open `http://<nas-address>:8080`.
 - **Episodes**: every episode found on the site, newest first, with its
   status: New, Queued, Downloading, Downloaded, Skipped, Failed, or File
   missing. Tick episodes and press **Download**, or **Skip** the ones you
-  never want, so automatic downloads leave them alone. **Check now** looks at
+  never want, so automatic downloads leave them alone. **Reset** makes a
+  downloaded episode look never downloaded. You can keep its file, which a
+  later download replaces, or delete it. **Check now** looks at
   the site straight away; **Stop** halts the current download, keeping what
   has arrived so it resumes later.
 - **Settings**: login, schedule, file naming and download options. Changes
@@ -155,6 +161,8 @@ The cookies are imported on the next check, and the session is kept in
   video until it's unzipped.
 - **File missing**: the downloaded file was moved or deleted. Tick it and
   press Download to fetch it again.
+- **Dates a day out**: set `TZ` (Settings → Time zone) to where you are.
+  Dropbox stores the time in UTC, and the date depends on the time zone.
 
 ## A note on terms of use
 

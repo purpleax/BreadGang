@@ -35,6 +35,7 @@ h1 { font-size: 18px; margin: 0; letter-spacing: -0.01em; }
 .btn:disabled { opacity: .45; cursor: default; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
 .btn.danger { color: var(--bad); }
+.btn.primary.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
 .bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 0 0 10px; display: none; }
 .bar > div { height: 100%; background: var(--accent); width: 0; transition: width .6s; }
 .bar.indeterminate > div { width: 30%; animation: slide 1.2s infinite ease-in-out; }
@@ -92,6 +93,12 @@ section.on { display: block; }
 .log div { white-space: pre-wrap; overflow-wrap: anywhere; }
 .log .ERROR { color: var(--bad); } .log .WARNING { color: var(--warn); }
 .log .ts { color: var(--muted); margin-right: 8px; }
+dialog { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); color: var(--text); max-width: 440px; width: calc(100% - 32px); padding: 18px 20px; }
+dialog::backdrop { background: rgb(0 0 0 / .35); }
+dialog h3 { margin: 0 0 8px; font-size: 16px; }
+dialog p { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+dialog .note { margin-top: 10px; }
+.dlgbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .loghead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; color: var(--muted); font-size: 14px; }
 @media (max-width: 680px) {
   .row { grid-template-columns: 24px 1fr auto; }
@@ -136,6 +143,7 @@ section.on { display: block; }
         <button class="btn primary" id="dlBtn" disabled>Download</button>
         <button class="btn" id="skipBtn" disabled>Skip</button>
         <button class="btn" id="unskipBtn" disabled>Unskip</button>
+        <button class="btn" id="resetBtn" disabled>Reset</button>
       </div>
       <div class="status" id="selInfo" style="flex:1"></div>
     </div>
@@ -152,6 +160,16 @@ section.on { display: block; }
     <div class="log" id="log"></div>
   </section>
 </div>
+
+<dialog id="resetDlg">
+  <form method="dialog">
+    <h3>Reset <span id="resetN"></span>?</h3>
+    <p>They'll show as New, as if never downloaded. With automatic downloads on, the next check downloads them again.</p>
+    <label class="toggle"><input type="checkbox" id="resetDelete"> Also delete the video files from the download folder</label>
+    <p class="note" id="resetNote">The files stay where they are. If an episode is downloaded again, the new file replaces the old one.</p>
+    <div class="dlgbtns"><button class="btn" value="cancel">Cancel</button><button class="btn primary" value="ok" id="resetOk">Reset</button></div>
+  </form>
+</dialog>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -240,7 +258,10 @@ let episodes = [], filter = "all", selected = new Set();
 const FILTERS = [["all", "All"], ["new", "New"], ["downloaded", "Downloaded"], ["skipped", "Skipped"], ["failed", "Failed"]];
 const LABEL = {new: "New", downloaded: "Downloaded", downloading: "Downloading", queued: "Queued", skipped: "Skipped", failed: "Failed", missing: "File missing"};
 const inFilter = (e, f) => f === "all" || e.status === f || (f === "failed" && e.status === "missing") || (f === "new" && e.status === "queued");
-const selectable = e => ["new", "skipped", "failed", "missing"].includes(e.status);
+const selectable = e => ["new", "skipped", "failed", "missing", "downloaded"].includes(e.status);
+const canDownload = e => ["new", "skipped", "failed", "missing"].includes(e.status);
+const canSkip = e => ["new", "failed"].includes(e.status);
+const canReset = e => ["downloaded", "missing", "failed"].includes(e.status);
 
 async function loadEpisodes() {
   const data = await api("/api/episodes");
@@ -257,6 +278,9 @@ function renderEpisodes() {
   $("#chips").innerHTML = FILTERS.map(([f, label]) =>
     `<button class="chip ${f === filter ? "on" : ""}" data-f="${f}">${label}<span class="n">${episodes.filter(e => inFilter(e, f)).length}</span></button>`).join("");
   const rows = visible();
+  // Only what's on screen stays ticked, so an action never hits a hidden episode.
+  const shown = new Set(rows.map(e => e.key));
+  selected = new Set([...selected].filter(k => shown.has(k)));
   const sel = rows.filter(selectable);
   const allOn = sel.length && sel.every(e => selected.has(e.key));
   let html = `<div class="row head"><input type="checkbox" id="all" ${allOn ? "checked" : ""} ${sel.length ? "" : "disabled"} aria-label="Select all"><div class="date">Date</div><div>Episode</div><div>Status</div></div>`;
@@ -277,10 +301,12 @@ function renderEpisodes() {
   }
   $("#list").innerHTML = html;
   const picked = episodes.filter(e => selected.has(e.key));
-  $("#dlBtn").disabled = !picked.length;
-  $("#dlBtn").textContent = picked.length ? `Download ${picked.length}` : "Download";
-  $("#skipBtn").disabled = !picked.some(e => e.status !== "skipped");
+  const nd = picked.filter(canDownload).length;
+  $("#dlBtn").disabled = !nd;
+  $("#dlBtn").textContent = nd ? `Download ${nd}` : "Download";
+  $("#skipBtn").disabled = !picked.some(canSkip);
   $("#unskipBtn").disabled = !picked.some(e => e.status === "skipped");
+  $("#resetBtn").disabled = !picked.some(canReset);
   $("#selInfo").textContent = picked.length ? `${picked.length} selected` : "Tick episodes to download or skip them";
 }
 $("#chips").onclick = ev => { const b = ev.target.closest(".chip"); if (b) { filter = b.dataset.f; renderEpisodes(); } };
@@ -299,8 +325,26 @@ $("#list").onclick = ev => {
   selected.has(e.key) ? selected.delete(e.key) : selected.add(e.key);
   renderEpisodes();
 };
-$("#dlBtn").onclick = async () => { const keys = [...selected]; selected.clear(); await api("/api/download", {keys}); pollNow(); };
-$("#skipBtn").onclick = async () => { const keys = [...selected]; selected.clear(); await api("/api/skip", {keys, skip: true}); pollNow(); };
+const pickedKeys = test => episodes.filter(e => selected.has(e.key) && test(e)).map(e => e.key);
+$("#dlBtn").onclick = async () => { const keys = pickedKeys(canDownload); selected.clear(); await api("/api/download", {keys}); pollNow(); };
+$("#skipBtn").onclick = async () => { const keys = pickedKeys(canSkip); selected.clear(); await api("/api/skip", {keys, skip: true}); pollNow(); };
+$("#resetBtn").onclick = () => {
+  const n = pickedKeys(canReset).length;
+  $("#resetN").textContent = n === 1 ? "1 episode" : `${n} episodes`;
+  $("#resetDelete").checked = false; $("#resetDelete").onchange();
+  $("#resetDlg").showModal();
+};
+$("#resetDelete").onchange = () => {
+  const del = $("#resetDelete").checked;
+  $("#resetNote").textContent = del ? "The files are deleted for good." : "The files stay where they are. If an episode is downloaded again, the new file replaces the old one.";
+  $("#resetOk").textContent = del ? "Reset and delete" : "Reset";
+  $("#resetOk").classList.toggle("danger", del);
+};
+$("#resetDlg").onclose = async () => {
+  if ($("#resetDlg").returnValue !== "ok") return;
+  const keys = pickedKeys(canReset); selected.clear();
+  await api("/api/reset", {keys, delete_files: $("#resetDelete").checked}); pollNow();
+};
 $("#unskipBtn").onclick = async () => { const keys = [...selected]; selected.clear(); await api("/api/skip", {keys, skip: false}); pollNow(); };
 
 // ---------------------------------------------------------------- settings
