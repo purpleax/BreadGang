@@ -6,12 +6,16 @@
 2. Collects every Dropbox link on that page and on the blog posts it links to.
    On this site each episode is a post that links to a Dropbox *folder*.
 3. Opens each new Dropbox folder (public, no Dropbox login) to list the video
-   files inside it, then downloads each new file straight from Dropbox into a
-   Plex-friendly "TV show" folder layout, remembering what it has done in
-   /state/state.json.
+   files inside it (zips included), keeps a catalog of every episode found,
+   and downloads new ones straight from Dropbox into one flat folder,
+   remembering what it has done in /state/state.json.
+
+Used two ways: by app.py (the web UI, which runs scans and downloads as jobs)
+and from the command line for one-off runs (RUN_ONCE=1, DRY_RUN=1).
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -20,6 +24,7 @@ import shutil
 import sys
 import threading
 import time
+import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,26 +48,191 @@ def env_bool(name: str, default: bool = False) -> bool:
     return v in ("1", "true", "yes", "on")
 
 
-START_URL = env("START_URL", "https://www.breadgangplus.com.au/uncut")
-SITE_EMAIL = env("SITE_EMAIL")
-SITE_PASSWORD = env("SITE_PASSWORD")
-SHOW_NAME = env("SHOW_NAME", "Bread Gang Uncut")
-MEDIA_DIR = Path(env("MEDIA_DIR", "/media"))
+class SyncError(RuntimeError):
+    """A problem the user has to fix (login, plan, settings); shown in the UI."""
+
+
+class Cancelled(Exception):
+    """The user pressed Stop."""
+
+
+MEDIA_DIR = Path(env("MEDIA_DIR", "/media"))    # the download folder, mounted from DOWNLOAD_PATH
 STATE_DIR = Path(env("STATE_DIR", "/state"))
-NAMING = env("NAMING", "sequential").lower()
-SEASON = int(env("SEASON", "1") or 1)
+DRY_RUN = env_bool("DRY_RUN")                   # command-line runs only
 PAGE_ORDER = env("PAGE_ORDER", "newest_first").lower()
-FOLLOW_LINKS = env_bool("FOLLOW_LINKS", True)
-MAX_DOWNLOADS = int(env("MAX_DOWNLOADS_PER_RUN", "0") or 0)
-DRY_RUN = env_bool("DRY_RUN")
-DEBUG_DUMP = env_bool("DEBUG_DUMP")
-RECHECK_FOLDERS = env_bool("RECHECK_FOLDERS")
-RESCAN_POSTS = env_bool("RESCAN_POSTS")
-DOWNLOAD_CONNECTIONS = max(1, int(env("DOWNLOAD_CONNECTIONS", "8") or 8))
-CHUNK_BYTES = max(1, int(env("CHUNK_MB", "32") or 32)) * 1024 * 1024
-PUID = int(env("PUID", "0") or 0)
-PGID = int(env("PGID", "0") or 0)
-VIDEO_EXTS = tuple(x.strip().lower() for x in env("VIDEO_EXTS", ".mp4,.mov,.mkv,.m4v,.avi").split(",") if x.strip())
+
+# Every option the web UI can change. A value comes from, in rising order of
+# priority: the default here, the environment (.env), then settings.json in
+# the state folder, which the UI writes.
+SETTINGS_SCHEMA: list[dict] = [
+    dict(key="SITE_EMAIL", type="str", default="", group="Login", label="Bread Gang Plus email"),
+    dict(key="SITE_PASSWORD", type="str", default="", group="Login", label="Bread Gang Plus password", secret=True,
+         help="Leave blank to keep the saved password."),
+    dict(key="START_URL", type="str", default="https://www.breadgangplus.com.au/uncut", group="Login",
+         label="Episodes page"),
+    dict(key="SCHEDULE_MODE", type="choice", default="interval", group="Schedule", label="Check for new episodes",
+         choices=[["interval", "Every few hours"], ["daily", "At set times each day"], ["off", "Only when I press Check now"]]),
+    dict(key="INTERVAL_HOURS", type="float", default=6, group="Schedule", label="Hours between checks", min=0.25, max=168),
+    dict(key="DAILY_TIMES", type="str", default="06:00", group="Schedule", label="Times of day",
+         help="24-hour times, comma separated, e.g. 06:00, 18:30"),
+    dict(key="TZ", type="str", default="UTC", group="Schedule", label="Time zone",
+         help="For the times above, e.g. Australia/Brisbane"),
+    dict(key="AUTO_DOWNLOAD", type="bool", default=True, group="Schedule", label="Download new episodes automatically",
+         help="Off: checks only list new episodes here for you to pick."),
+    dict(key="MAX_DOWNLOADS_PER_RUN", type="int", default=0, group="Schedule", label="Most downloads per check",
+         min=0, help="0 = no limit. Useful to spread out the first big backfill."),
+    dict(key="DOWNLOAD_SUBFOLDER", type="str", default="", group="Files", label="Subfolder",
+         help="Optional folder inside the download folder. Blank saves straight into it."),
+    dict(key="FILENAME_TEMPLATE", type="str", default="{year}-{month}-{day}-{show} - {title}", group="Files",
+         label="File name", help="Fields: {year} {month} {day} {date} {show} {title}. The date is the post's publish date."),
+    dict(key="SHOW_NAME", type="str", default="Bread Gang Uncut", group="Files", label="Show name",
+         help="Used for {show} in the file name."),
+    dict(key="VIDEO_EXTS", type="str", default=".mp4,.mov,.mkv,.m4v,.avi", group="Files", label="Video file types"),
+    dict(key="PUID", type="int", default=0, group="Files", label="File owner user ID", min=0,
+         help="0 = leave as root. Match your NAS media user (id -u)."),
+    dict(key="PGID", type="int", default=0, group="Files", label="File owner group ID", min=0),
+    dict(key="DOWNLOAD_CONNECTIONS", type="int", default=8, group="Downloads", label="Connections per download",
+         min=1, max=32, help="Dropbox caps each connection at about 10 MB/s; more connections go faster."),
+    dict(key="CHUNK_MB", type="int", default=32, group="Downloads", label="Piece size (MB)", min=1, max=1024),
+    dict(key="FOLLOW_LINKS", type="bool", default=True, group="Advanced", label="Open each post to find its link"),
+    dict(key="RECHECK_FOLDERS", type="bool", default=False, group="Advanced",
+         label="Re-open finished Dropbox folders on every check"),
+    dict(key="RESCAN_POSTS", type="bool", default=False, group="Advanced",
+         label="Re-read every post on every check", help="Normally each post is read once."),
+    dict(key="DEBUG_DUMP", type="bool", default=False, group="Advanced",
+         label="Save page dumps for troubleshooting", help="Written to state/debug."),
+]
+SETTINGS_FILE = STATE_DIR / "settings.json"
+_SCHEMA = {f["key"]: f for f in SETTINGS_SCHEMA}
+
+
+def _coerce(field: dict, value):
+    t = field["type"]
+    if t == "bool":
+        return value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on")
+    if t == "int":
+        return int(float(value))
+    if t == "float":
+        return float(value)
+    return str(value).strip()
+
+
+def load_settings() -> dict:
+    values = {f["key"]: f["default"] for f in SETTINGS_SCHEMA}
+    for f in SETTINGS_SCHEMA:
+        if os.environ.get(f["key"], "").strip():
+            try:
+                values[f["key"]] = _coerce(f, os.environ[f["key"]])
+            except ValueError:
+                pass
+    if not os.environ.get("INTERVAL_HOURS") and env("INTERVAL_SECONDS"):  # older .env files
+        try:
+            values["INTERVAL_HOURS"] = int(env("INTERVAL_SECONDS")) / 3600
+        except ValueError:
+            pass
+    if SETTINGS_FILE.exists():
+        try:
+            saved = json.loads(SETTINGS_FILE.read_text())
+            for k, v in saved.items():
+                if k in _SCHEMA:
+                    values[k] = _coerce(_SCHEMA[k], v)
+        except Exception as e:
+            LOG.error("Could not read %s (%s); using defaults and .env", SETTINGS_FILE, e)
+    return values
+
+
+def parse_daily_times(text: str) -> list[tuple[int, int]]:
+    out = []
+    for part in re.split(r"[,\s]+", text.strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", part)
+        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+            raise ValueError(f"'{part}' is not a time like 06:00")
+        out.append((int(m.group(1)), int(m.group(2))))
+    return sorted(set(out))
+
+
+def validate_settings(values: dict) -> dict[str, str]:
+    """Field -> problem, for values about to be saved."""
+    errors: dict[str, str] = {}
+    for f in SETTINGS_SCHEMA:
+        k = f["key"]
+        try:
+            v = _coerce(f, values.get(k, f["default"]))
+        except (TypeError, ValueError):
+            errors[k] = "Not a valid number"
+            continue
+        if f["type"] in ("int", "float"):
+            if "min" in f and v < f["min"]:
+                errors[k] = f"Must be at least {f['min']}"
+            elif "max" in f and v > f["max"]:
+                errors[k] = f"Must be at most {f['max']}"
+        if f["type"] == "choice" and v not in [c[0] for c in f["choices"]]:
+            errors[k] = "Pick one of the options"
+    tpl = str(values.get("FILENAME_TEMPLATE", ""))
+    try:
+        sample = tpl.format(year="2026", month="04", day="29", date="2026-04-29", show="Show", title="Title")
+        if "{title}" not in tpl:
+            errors["FILENAME_TEMPLATE"] = "Must include {title}, or every episode gets the same name"
+        elif "/" in sample or "\\" in sample:
+            errors["FILENAME_TEMPLATE"] = "Can't contain / or \\ (use Subfolder for folders)"
+    except (KeyError, IndexError, ValueError) as e:
+        errors["FILENAME_TEMPLATE"] = f"Unknown field or bad braces: {e}"
+    sub = str(values.get("DOWNLOAD_SUBFOLDER", "")).strip()
+    if sub and (sub.startswith("/") or ".." in Path(sub).parts):
+        errors["DOWNLOAD_SUBFOLDER"] = "Must be a folder name inside the download folder, without .."
+    try:
+        parse_daily_times(str(values.get("DAILY_TIMES", "")))
+        if values.get("SCHEDULE_MODE") == "daily" and not parse_daily_times(str(values.get("DAILY_TIMES", ""))):
+            errors["DAILY_TIMES"] = "Add at least one time"
+    except ValueError as e:
+        errors["DAILY_TIMES"] = str(e)
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(str(values.get("TZ", "UTC")).strip() or "UTC")
+    except Exception:
+        errors["TZ"] = "Unknown time zone; use a name like Australia/Brisbane"
+    exts = [x.strip() for x in str(values.get("VIDEO_EXTS", "")).split(",") if x.strip()]
+    if not exts or any(not x.startswith(".") for x in exts):
+        errors["VIDEO_EXTS"] = "A comma-separated list like .mp4,.mkv"
+    return errors
+
+
+def save_settings(values: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    clean = {f["key"]: _coerce(f, values.get(f["key"], f["default"])) for f in SETTINGS_SCHEMA}
+    tmp = SETTINGS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(clean, indent=2))
+    os.chmod(tmp, 0o600)  # holds the site password
+    tmp.replace(SETTINGS_FILE)
+
+
+def apply_settings(values: dict) -> None:
+    """Make `values` the settings the engine uses. Call between jobs, not during one."""
+    global START_URL, SITE_EMAIL, SITE_PASSWORD, SHOW_NAME, FOLLOW_LINKS, MAX_DOWNLOADS, DEBUG_DUMP
+    global RECHECK_FOLDERS, RESCAN_POSTS, DOWNLOAD_CONNECTIONS, CHUNK_BYTES, PUID, PGID, VIDEO_EXTS
+    global FILENAME_TEMPLATE, DOWNLOAD_SUBFOLDER, SETTINGS
+    SETTINGS = dict(values)
+    START_URL = values["START_URL"]
+    SITE_EMAIL = values["SITE_EMAIL"]
+    SITE_PASSWORD = values["SITE_PASSWORD"]
+    SHOW_NAME = values["SHOW_NAME"]
+    FOLLOW_LINKS = values["FOLLOW_LINKS"]
+    MAX_DOWNLOADS = max(0, values["MAX_DOWNLOADS_PER_RUN"])
+    DEBUG_DUMP = values["DEBUG_DUMP"]
+    RECHECK_FOLDERS = values["RECHECK_FOLDERS"]
+    RESCAN_POSTS = values["RESCAN_POSTS"]
+    DOWNLOAD_CONNECTIONS = max(1, values["DOWNLOAD_CONNECTIONS"])
+    CHUNK_BYTES = max(1, values["CHUNK_MB"]) * 1024 * 1024
+    PUID = values["PUID"]
+    PGID = values["PGID"]
+    VIDEO_EXTS = tuple(x.strip().lower() for x in values["VIDEO_EXTS"].split(",") if x.strip())
+    FILENAME_TEMPLATE = values["FILENAME_TEMPLATE"]
+    DOWNLOAD_SUBFOLDER = values["DOWNLOAD_SUBFOLDER"].strip().strip("/")
+
+
+apply_settings(load_settings())
 
 STATE_FILE = STATE_DIR / "state.json"
 STORAGE_FILE = STATE_DIR / "storage.json"   # Playwright storage_state (cookies)
@@ -87,20 +257,63 @@ EMOJI_RE = re.compile("[\U0001F000-\U0001FFFF☀-➿⬀-⯿️‍©®™〰〽]"
 # --------------------------------------------------------------------------
 # Small helpers
 # --------------------------------------------------------------------------
+# state.json holds:
+#   catalog  every episode ever found: key -> {title, date, url, remote_name, ...}
+#   items    the downloaded ones: key -> {file, files?, downloaded_at, ...}
+#   ignored  keys the user chose to skip
+#   errors   key -> {message, at} for the last failed download
+#   posts / folders  scan caches, so later checks only open what's new
+STATE_LOCK = threading.RLock()
+STATE_VERSION = 0  # bumped on every save, so the UI knows when to refresh
+
+
 def load_state() -> dict:
-    state = {"items": {}, "folders": {}, "posts": {}, "episodes": {}, "next_episode": 1}
+    state = {"items": {}, "folders": {}, "posts": {}, "catalog": {}, "ignored": [], "errors": {}}
     if STATE_FILE.exists():
         with STATE_FILE.open() as f:
             state.update(json.load(f))
+    for old in ("episodes", "next_episode"):  # numbering from older versions
+        state.pop(old, None)
+    # Downloads recorded before the catalog existed.
+    for key, rec in state["items"].items():
+        state["catalog"].setdefault(key, {
+            "key": key, "url": rec.get("url"), "title": rec.get("title"), "date": rec.get("date"),
+            "source": rec.get("source"), "found_at": rec.get("downloaded_at")})
     return state
 
 
 def save_state(state: dict) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    with tmp.open("w") as f:
-        json.dump(state, f, indent=2, sort_keys=True)
-    tmp.replace(STATE_FILE)
+    global STATE_VERSION
+    with STATE_LOCK:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        with tmp.open("w") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+        tmp.replace(STATE_FILE)
+        STATE_VERSION += 1
+
+
+# --------------------------------------------------------------------------
+# Live status, for the web UI
+# --------------------------------------------------------------------------
+STATUS_LOCK = threading.Lock()
+STATUS: dict = {"phase": "idle", "message": "", "current": None}
+CANCEL = threading.Event()
+
+
+def set_status(**kw) -> None:
+    with STATUS_LOCK:
+        STATUS.update(kw)
+
+
+def get_status() -> dict:
+    with STATUS_LOCK:
+        return copy.deepcopy(STATUS)
+
+
+def check_cancel() -> None:
+    if CANCEL.is_set():
+        raise Cancelled()
 
 
 def normalize_dropbox(url: str) -> str:
@@ -261,8 +474,8 @@ def open_email_login_form(page: Page) -> None:
 
 def do_login(page: Page) -> None:
     if not SITE_EMAIL or not SITE_PASSWORD:
-        raise SystemExit("The page asked for a login but SITE_EMAIL / SITE_PASSWORD are not set "
-                         "(or drop a cookies.txt into the state folder; see README).")
+        raise SyncError("The site asked for a login but no email/password is set. Add them under "
+                        "Settings (or drop a cookies.txt into the state folder; see README).")
     LOG.info("Login dialog shown, logging in as %s", SITE_EMAIL)
     open_email_login_form(page)
     form = page.locator(FORM_SEL)
@@ -281,8 +494,8 @@ def do_login(page: Page) -> None:
             err = page.locator('[role="alert"], [class*="error"]').first.inner_text(timeout=1000)
         except Exception:
             pass
-        raise SystemExit(f"Login did not complete. Site said: {err or '(no message)'}. "
-                         "Check SITE_EMAIL/SITE_PASSWORD, or use cookie login (README).")
+        raise SyncError(f"Login did not complete. Site said: {err or '(no message)'}. "
+                         "Check the email and password in Settings, or use cookie login (README).")
     settle(page)
     LOG.info("Logged in; saving session to %s", STORAGE_FILE)
     page.context.storage_state(path=str(STORAGE_FILE))
@@ -341,9 +554,11 @@ JS_EXTRACT = r"""
 def expand_page(page: Page, rounds: int) -> None:
     """Scroll to the bottom and click any 'load more' buttons so lazy content renders."""
     last_height = -1
+    stable = 0
     for _ in range(rounds):
         page.mouse.wheel(0, 4000)
-        page.wait_for_timeout(600)
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        page.wait_for_timeout(800)
         btn = page.get_by_role("button", name=re.compile(r"load more|show more|see more|more posts", re.I))
         try:
             if btn.count() and btn.first.is_visible():
@@ -352,7 +567,10 @@ def expand_page(page: Page, rounds: int) -> None:
         except Exception:
             pass
         height = page.evaluate("document.body.scrollHeight")
-        if height == last_height:
+        # Wix loads more posts as you scroll; wait for the height to hold for a
+        # few rounds, since one slow batch would otherwise end the scroll early.
+        stable = stable + 1 if height == last_height else 0
+        if stable >= 3:
             break
         last_height = height
     page.evaluate("window.scrollTo(0, 0)")
@@ -427,10 +645,10 @@ def open_site_page(page: Page, url: str, is_start: bool) -> None:
         page.goto(url, wait_until="domcontentloaded", timeout=90000)
         settle(page, idle_ms=10000)
         if login_dialog_visible(page, wait_ms=3000):
-            raise SystemExit("Still seeing the login dialog after logging in.")
+            raise SyncError("Still seeing the login dialog after logging in.")
 
     if re.search(r"/(paywall|plans-pricing)", page.url):
-        raise SystemExit(f"Redirected to {page.url}: the account does not seem to have an active plan.")
+        raise SyncError(f"Redirected to {page.url}: the account does not seem to have an active plan.")
 
 
 def link_records(data: dict, is_start: bool) -> list[dict]:
@@ -507,6 +725,13 @@ def scrape_site(page: Page, state: dict) -> list[dict]:
                     and clean not in post_urls and clean.rstrip("/") != START_URL.rstrip("/")):
                 post_urls.append(clean)
 
+    # The feed loads lazily and doesn't always show its oldest posts (e.g. "The
+    # Archives"), so keep every post seen on an earlier run in the scan too.
+    in_feed = len(post_urls)
+    for url in posts_cache:
+        if url not in post_urls:
+            post_urls.append(url)
+
     now = datetime.now(timezone.utc)
 
     def needs_read(url: str) -> bool:
@@ -519,10 +744,13 @@ def scrape_site(page: Page, state: dict) -> list[dict]:
         return False
 
     to_read = [u for u in post_urls if needs_read(u)]
-    LOG.info("Feed lists %d post(s): reading %d, %d from cache", len(post_urls), len(to_read), len(post_urls) - len(to_read))
+    LOG.info("Feed lists %d post(s), %d known in all: reading %d, %d from cache",
+             in_feed, len(post_urls), len(to_read), len(post_urls) - len(to_read))
 
     for url in post_urls:
         if url in to_read:
+            check_cancel()
+            set_status(message=f"Reading post {urlparse(url).path}")
             open_site_page(page, url, is_start=False)
             pdata = extract_from_all_frames(page)
             dump_debug(page, urlparse(url).path, pdata)
@@ -559,12 +787,76 @@ JS_DBX_LIST = r"""
 }
 """
 
+# Dropbox only renders the rows that are on screen (a long folder such as
+# "The Archives" shows ~16 of its 45 entries), so scroll its list to load the rest.
+JS_DBX_SCROLL = r"""
+() => {
+  let moved = false;
+  for (const el of document.querySelectorAll('*')) {
+    const oy = getComputedStyle(el).overflowY;
+    if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 20) {
+      const before = el.scrollTop;
+      el.scrollTop = before + el.clientHeight * 0.8;
+      if (el.scrollTop !== before) moved = true;
+    }
+  }
+  const y = window.scrollY;
+  window.scrollBy(0, window.innerHeight * 0.8);
+  return moved || window.scrollY !== y;
+}
+"""
 
-def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None = None) -> list[dict]:
-    """Open a public Dropbox folder and return its video files: [{url, name}], recursing into subfolders."""
+# Folder names that say nothing about the episode ("UNCUT", "EXTENDED"); a file
+# inside one is titled after the folder above it instead.
+GENERIC_FOLDER_RE = re.compile(
+    r"^(uncut|extended|uncensored|patreon|bread gang plus|bgp|videos?|episode|full)"
+    r"([\s&+/:,-]+(and\s+)?(uncut|extended|uncensored|patreon|version|episode|scenes))*$", re.I)
+MAX_FOLDER_DEPTH = 4
+
+
+def _dbx_folder_path(url: str) -> tuple[str, list[str]]:
+    """(share id, folder path inside the share) of a Dropbox folder link.
+    Links look like /scl/fo/<share id>/<item hash>[/Sub Folder[/Nested]], and
+    every entry in a share gets its own hash, so only the path tells a child
+    folder apart from a breadcrumb link back to a parent."""
+    segs = [unquote(x) for x in urlparse(url).path.split("/") if x]
+    if len(segs) >= 4 and segs[0] == "scl" and segs[1] == "fo":
+        return segs[2], segs[4:]
+    return "", segs
+
+
+def _is_child_folder(parent_url: str, url: str) -> bool:
+    pid, ppath = _dbx_folder_path(parent_url)
+    cid, cpath = _dbx_folder_path(url)
+    return bool(pid) and pid == cid and len(cpath) == len(ppath) + 1 and cpath[:len(ppath)] == ppath
+
+
+def _dbx_rows(page: Page) -> tuple[list[dict], bool]:
+    """All rows of the open Dropbox folder page, scrolling until no new ones appear."""
+    data = page.evaluate(JS_DBX_LIST)
+    rows = {r["href"]: r for r in data["rows"]}
+    quiet = 0
+    for _ in range(200):
+        if not page.evaluate(JS_DBX_SCROLL):
+            break
+        page.wait_for_timeout(600)
+        before = len(rows)
+        for r in page.evaluate(JS_DBX_LIST)["rows"]:
+            rows.setdefault(r["href"], r)
+        quiet = quiet + 1 if len(rows) == before else 0
+        if quiet >= 3:
+            break
+    return list(rows.values()), data["empty"]
+
+
+def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None = None,
+                        label: str = "") -> list[dict]:
+    """Open a public Dropbox folder and return its video and zip files as
+    [{url, name, folder}], recursing into subfolders. `folder` is the name of
+    the nearest meaningful subfolder the file sits in ("" at the top level)."""
     seen = seen if seen is not None else set()
     key = normalize_dropbox(url)
-    if key in seen or depth > 2:
+    if key in seen:
         return []
     seen.add(key)
     page.goto(url, wait_until="domcontentloaded", timeout=60000)
@@ -574,26 +866,32 @@ def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None =
     except PWTimeout:
         LOG.warning("Dropbox folder page did not render a file list: %s", url)
     page.wait_for_timeout(1500)
-    data = page.evaluate(JS_DBX_LIST)
+    rows, empty = _dbx_rows(page)
 
     files: list[dict] = []
-    subfolders: list[str] = []
-    for row in data["rows"]:
+    subfolders: list[tuple[str, str]] = []
+    for row in rows:
         href = row["href"]
         rkey = normalize_dropbox(href)
         if rkey in seen:
             continue
         name = row["text"]
-        if is_video_name(name):
-            files.append({"url": href, "name": name})
+        if is_video_name(name) or Path(name).suffix.lower() == ".zip":
+            files.append({"url": href, "name": name, "folder": label})
         elif Path(name).suffix.lower() in OTHER_FILE_EXTS:
             continue
-        elif dropbox_kind(href) == "folder" and rkey.startswith(key.split("?")[0].rsplit("/", 1)[0]):
-            subfolders.append(href)
-    if data["empty"] and not files and not subfolders:
+        elif dropbox_kind(href) == "folder" and _is_child_folder(url, href):
+            subfolders.append((href, name))
+    if empty and not files and not subfolders:
         LOG.info("Dropbox folder is empty (will check again next run): %s", url)
-    for sub in subfolders:
-        files.extend(list_dropbox_folder(page, sub, depth + 1, seen))
+    for sub, sub_name in subfolders:
+        sub_label = label if GENERIC_FOLDER_RE.match(sub_name.strip()) else sub_name
+        if depth + 1 > MAX_FOLDER_DEPTH:
+            # Too deep to open: download the whole folder, which Dropbox serves as a zip.
+            LOG.info("  folder nested too deep, will download it as a zip: %s", sub_name)
+            files.append({"url": sub, "name": f"{sub_name}.zip", "folder": sub_label, "folder_zip": True})
+        else:
+            files.extend(list_dropbox_folder(page, sub, depth + 1, seen, sub_label))
     return files
 
 
@@ -618,10 +916,13 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
             offer(link["key"], 1, order, link)
             continue
         known = state["folders"].get(link["key"])
+        done = set(state["items"]) | set(state.get("ignored", []))
         if known and not RECHECK_FOLDERS and known.get("file_keys") \
-                and all(k in state["items"] for k in known["file_keys"]):
+                and all(k in done for k in known["file_keys"]):
             continue  # nothing new to do for this folder
+        check_cancel()
         LOG.info("Listing Dropbox folder for '%s'", link["title"])
+        set_status(message=f"Listing Dropbox folder: {link['title']}")
         try:
             files = list_dropbox_folder(page, link["url"])
         except Exception as e:
@@ -632,12 +933,13 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
             fkey = normalize_dropbox(f["url"])
             file_keys.append(fkey)
             title = link["title"]
-            if len(files) > 3:      # an archive dump: the file names are the titles
-                title = sanitize(Path(f["name"]).stem)
+            if len(files) > 3:      # an archive dump: one episode per file, titled by its folder
+                title = sanitize(f.get("folder") or Path(f["name"]).stem)
             elif len(files) > 1:    # a multi-part episode
                 title = sanitize(f"{title} - {Path(f['name']).stem}")
             offer(fkey, len(files), order, {**link, "key": fkey, "url": f["url"], "kind": "file", "title": title,
-                                            "folder_key": link["key"], "remote_name": f["name"]})
+                                            "folder_key": link["key"], "remote_name": f["name"],
+                                            "folder_zip": f.get("folder_zip", False)})
         LOG.info("  %d video file(s): %s", len(files), ", ".join(f["name"] for f in files) or "-")
         state["folders"][link["key"]] = {
             "title": link["title"], "url": link["url"], "file_keys": file_keys,
@@ -649,17 +951,106 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
 # --------------------------------------------------------------------------
 # Download side
 # --------------------------------------------------------------------------
-def target_path(item: dict, ext: str) -> Path:
-    show = sanitize(SHOW_NAME)
-    title = item["title"]
-    if NAMING == "date" and item.get("date"):
-        season_dir = f"Season {item['date'][:4]}"
-        name = f"{show} - {item['date']} - {title}{ext}"
-    else:
-        ep = item["episode"]
-        season_dir = f"Season {SEASON:02d}"
-        name = f"{show} - s{SEASON:02d}e{ep:02d} - {title}{ext}"
-    return MEDIA_DIR / show / season_dir / name
+def output_dir() -> Path:
+    return MEDIA_DIR / DOWNLOAD_SUBFOLDER if DOWNLOAD_SUBFOLDER else MEDIA_DIR
+
+
+def episode_date(item: dict) -> str:
+    """The post's publish date, else the day the episode was first found."""
+    return item.get("date") or (item.get("found_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+
+
+def file_stem(item: dict, part: int = 0, template: str | None = None, show: str | None = None) -> str:
+    """File name without extension, from FILENAME_TEMPLATE. `part` > 0 adds
+    " - ptN", for a zip that holds more than one video."""
+    date = episode_date(item)
+    y, m, d = (date.split("-") + ["", "", ""])[:3]
+    title = item["title"] + (f" - pt{part}" if part else "")
+    name = (template or FILENAME_TEMPLATE).format(year=y, month=m, day=d, date=date,
+                                                  show=SHOW_NAME if show is None else show, title=title)
+    return sanitize(name, limit=200)
+
+
+def target_path(item: dict, ext: str, part: int = 0) -> Path:
+    return output_dir() / f"{file_stem(item, part)}{ext}"
+
+
+def _free_name(path: Path) -> Path:
+    """`path`, or "name (2).ext" etc. if something else already has that name."""
+    n = 2
+    candidate = path
+    while candidate.exists() or candidate.with_name(candidate.name + ".part").exists():
+        candidate = path.with_name(f"{path.stem} ({n}){path.suffix}")
+        n += 1
+    return candidate
+
+
+def item_files(rec: dict) -> list[str]:
+    return rec.get("files") or ([rec["file"]] if rec.get("file") else [])
+
+
+JUNK_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def _remove_if_empty(folder: Path) -> bool:
+    """Delete a folder under MEDIA_DIR that holds nothing, or only Finder/Windows junk files."""
+    if folder == MEDIA_DIR or MEDIA_DIR not in folder.parents or not folder.is_dir():
+        return False
+    entries = list(folder.iterdir())
+    if any(e.name not in JUNK_FILES or e.is_dir() for e in entries):
+        return False
+    for e in entries:
+        e.unlink()
+    folder.rmdir()
+    return True
+
+
+def relocate_downloads(state: dict) -> int:
+    """Rename downloaded files to match the current file name settings (also
+    moves files from older versions' "Show/Season 01" folders). Returns how
+    many files moved."""
+    moved = 0
+    with STATE_LOCK:
+        records = list(state["items"].items())
+    for key, rec in records:
+        info = {**rec, **state["catalog"].get(key, {})}
+        if not info.get("title"):
+            continue
+        files = item_files(rec)
+        new_files = []
+        for i, f in enumerate(files, 1):
+            src = Path(f)
+            want = target_path(info, src.suffix, part=i if len(files) > 1 else 0)
+            if MEDIA_DIR not in src.parents:
+                new_files.append(f)  # not in the download folder: never touch it
+                continue
+            if src != want and src.exists() and not want.exists():
+                want.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.replace(src, want)
+                except OSError as e:
+                    LOG.warning("Could not rename %s: %s", src.name, e)
+                    new_files.append(f)
+                    continue
+                chown(want)
+                LOG.info("Renamed %s -> %s", src.name, want.relative_to(MEDIA_DIR))
+                moved += 1
+                for parent in (src.parent, src.parent.parent):  # tidy emptied old folders
+                    if not _remove_if_empty(parent):
+                        break
+                new_files.append(str(want))
+            elif src != want and not src.exists() and want.exists():
+                new_files.append(str(want))  # renamed earlier, but the state wasn't saved
+            else:
+                new_files.append(f)
+        if new_files != files:
+            with STATE_LOCK:
+                rec["file"] = new_files[0]
+                if len(new_files) > 1:
+                    rec["files"] = new_files
+    if moved:
+        save_state(state)
+    return moved
 
 
 class _Progress:
@@ -675,6 +1066,10 @@ class _Progress:
     def add(self, n: int) -> None:
         with self.lock:
             self.done += n
+            elapsed = max(time.time() - self.started, 0.001)
+            set_status(current={"name": self.name, "done": self.done, "total": self.total,
+                                "rate": (self.done - self.base) / elapsed})
+        check_cancel()
 
     def maybe_log(self, every: float = 15.0) -> None:
         now = time.time()
@@ -716,8 +1111,9 @@ def _fetch_chunk(url: str, fd: int, start: int, end: int, progress: _Progress, r
                 raise RuntimeError(f"short read: got {pos - start} of {end - start + 1} bytes")
             return
         except Exception as e:
-            progress.add(-written)
-            if attempt == retries:
+            with progress.lock:  # (not add(): that would re-raise Cancelled)
+                progress.done -= written
+            if isinstance(e, Cancelled) or CANCEL.is_set() or attempt == retries:
                 raise
             LOG.warning("  chunk %d-%d failed (%s); retry %d/%d", start, end, e, attempt, retries - 1)
             time.sleep(2 * attempt)
@@ -795,24 +1191,91 @@ def _download_parallel(url: str, part: Path, total: int, name: str) -> None:
                     try:
                         fut.result()
                         done.add(i)
-                    except Exception as ex:
+                    except (Exception, Cancelled) as ex:
                         error = error or ex
                         queue.clear()  # stop scheduling; let in-flight chunks finish
                 if finished:
                     save_done()
                 progress.maybe_log()
+            if isinstance(error, Cancelled) or CANCEL.is_set():
+                save_done()
+                raise Cancelled()
             if error:
-                raise RuntimeError(f"{error} ({len(done)}/{n_chunks} chunks saved; will resume next run)")
+                raise RuntimeError(f"{error} ({len(done)}/{n_chunks} chunks saved; will resume next time)")
         os.fsync(fd)
     finally:
         os.close(fd)
     chunks_file.unlink(missing_ok=True)
 
 
-def download(item: dict) -> Path:
+ZIP_MAGIC = b"PK\x03\x04"
+
+
+def _looks_like_zip(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == ZIP_MAGIC
+    except OSError:
+        return False
+
+
+def unzip_episode(zpath: Path, item: dict) -> list[Path]:
+    """Extract the video(s) from a downloaded zip into the season folder under
+    the episode's name, then delete the zip. On failure the zip is kept, so the
+    next run retries the unzip without downloading again."""
+    try:
+        zf = zipfile.ZipFile(zpath)
+    except zipfile.BadZipFile as e:
+        zpath.unlink(missing_ok=True)
+        raise RuntimeError(f"{zpath.name} is not a readable zip ({e}); it will be downloaded again next run")
+    out: list[Path] = []
+    with zf:
+        videos = sorted((m for m in zf.infolist()
+                         if not m.is_dir() and is_video_name(m.filename)
+                         and not m.filename.startswith("__MACOSX/")
+                         and not Path(m.filename).name.startswith("._")),
+                        key=lambda m: m.filename.lower())
+        if not videos:
+            names = ", ".join(m.filename for m in zf.infolist()[:10]) or "nothing"
+            raise RuntimeError(f"{zpath.name} has no video files in it (it holds: {names}); "
+                               "the zip is left in place for you to look at")
+        need = sum(m.file_size for m in videos) + 512 * 1024 * 1024
+        free = shutil.disk_usage(zpath.parent).free
+        if free < need:
+            raise RuntimeError(f"not enough disk space to unzip {zpath.name}: need {need/1e9:.1f} GB, "
+                               f"{free/1e9:.1f} GB free; the zip is kept and the unzip is retried next run")
+        for n, m in enumerate(videos, 1):
+            dest = _free_name(target_path(item, Path(m.filename).suffix.lower(), part=n if len(videos) > 1 else 0))
+            tmp = dest.with_name(dest.name + ".part")
+            LOG.info("Unzipping %s -> %s", m.filename, dest.name)
+            progress = _Progress(dest.name, m.file_size or 1, 0)
+            with zf.open(m) as src, tmp.open("wb") as dst:  # zipfile checks the CRC at the end
+                while True:
+                    buf = src.read(8 << 20)
+                    if not buf:
+                        break
+                    dst.write(buf)
+                    try:
+                        progress.add(len(buf))
+                    except Cancelled:
+                        dst.close()
+                        tmp.unlink(missing_ok=True)
+                        raise
+                    progress.maybe_log()
+            tmp.replace(dest)
+            chown(dest)
+            out.append(dest)
+    zpath.unlink()
+    LOG.info("Unzipped %d video(s) from %s and deleted the zip", len(out), zpath.name)
+    return out
+
+
+def download(item: dict) -> list[Path]:
+    """Download one item. Returns the video file(s) it produced: one, or
+    several when it was a zip holding more than one video."""
     url = direct_dropbox_url(item["url"])
 
-    # Probe: learn the real filename, size and the final (redirected) URL.
+    # Probe: learn the real filename, size, type and whether ranges work.
     with _session().get(url, stream=True, timeout=(30, 120), allow_redirects=True) as r:
         r.raise_for_status()
         ctype = r.headers.get("content-type", "")
@@ -824,125 +1287,199 @@ def download(item: dict) -> Path:
     # to. The redirect target is single-use and answers range requests with 403.
     if "text/html" in ctype:
         raise RuntimeError("Dropbox returned a web page instead of a file; the link may be dead or password-protected")
-    if remote_name.lower().endswith(".zip") and not item["url"].lower().split("?")[0].endswith(".zip"):
-        raise RuntimeError("Link is a folder share, not a file (should have been listed first)")
 
-    ext = Path(remote_name).suffix.lower() or ".mp4"
+    # A .zip file, or a folder (Dropbox zips a folder on the fly; those zips
+    # can't be fetched in pieces, so they come down over one connection).
+    is_zip = remote_name.lower().endswith(".zip") or "zip" in ctype.lower() or bool(item.get("folder_zip"))
+    ext = ".zip" if is_zip else (Path(remote_name).suffix.lower() or ".mp4")
     dest = target_path(item, ext)
+    resumable = dest.with_name(dest.name + ".part").exists() or (is_zip and dest.exists())
+    if not resumable:
+        dest = _free_name(dest)  # another episode already has this name
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
 
-    if total:
-        have = _bytes_already_done(part, total)
-        free = shutil.disk_usage(dest.parent).free
-        needed = total - have + 512 * 1024 * 1024  # keep a 512 MB margin
-        if free < needed:
-            raise RuntimeError(f"not enough disk space: need {needed/1e9:.1f} GB, {free/1e9:.1f} GB free")
-
-    mode = f"{DOWNLOAD_CONNECTIONS} connections" if ranges and total and DOWNLOAD_CONNECTIONS > 1 else "1 connection"
-    LOG.info("Downloading %s (%s, %s) -> %s", remote_name,
-             f"{total/1e9:.2f} GB" if total else "size unknown", mode, dest)
-    started = time.time()
-    if ranges and total and DOWNLOAD_CONNECTIONS > 1:
-        _download_parallel(url, part, total, dest.name)
+    if is_zip and dest.exists() and (not total or dest.stat().st_size == total):
+        LOG.info("%s is already downloaded from an earlier run; unzipping it", dest.name)
     else:
-        _download_single(url, part, total, dest.name)
+        if total:
+            have = _bytes_already_done(part, total)
+            free = shutil.disk_usage(dest.parent).free
+            # A zip needs room for itself and for what comes out of it.
+            needed = (total - have) + (total if is_zip else 0) + 512 * 1024 * 1024
+            if free < needed:
+                raise RuntimeError(f"not enough disk space: need {needed/1e9:.1f} GB, {free/1e9:.1f} GB free")
 
-    size = part.stat().st_size
-    if total and size != total:
-        raise RuntimeError(f"Incomplete download: got {size} of {total} bytes")
-    part.replace(dest)
-    chown(dest)
+        parallel = ranges and total and DOWNLOAD_CONNECTIONS > 1
+        mode = f"{DOWNLOAD_CONNECTIONS} connections" if parallel else "1 connection"
+        LOG.info("Downloading %s (%s, %s%s) -> %s", remote_name,
+                 f"{total/1e9:.2f} GB" if total else "size unknown", mode,
+                 ", will unzip" if is_zip else "", dest)
+        started = time.time()
+        if parallel:
+            _download_parallel(url, part, total, dest.name)
+        else:
+            _download_single(url, part, total, dest.name)
+
+        size = part.stat().st_size
+        if total and size != total:
+            raise RuntimeError(f"Incomplete download: got {size} of {total} bytes")
+        part.replace(dest)
+        secs = max(time.time() - started, 0.001)
+        LOG.info("Done %s in %.0fs (%.0f MB/s)", dest.name, secs, size / secs / 1e6)
+
     for parent in (dest.parent, dest.parent.parent):
         chown(parent)
-    secs = max(time.time() - started, 0.001)
-    LOG.info("Done %s in %.0fs (%.0f MB/s)", dest.name, secs, size / secs / 1e6)
-    return dest
+    if not is_zip and _looks_like_zip(dest):
+        LOG.info("%s is actually a zip; unzipping it", dest.name)
+        zpath = dest.with_suffix(".zip")
+        dest.replace(zpath)
+        dest, is_zip = zpath, True
+    if is_zip:
+        return unzip_episode(dest, item)
+    chown(dest)
+    return [dest]
 
 
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
+def _new_browser_context(p):
+    browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+    ctx_kwargs = dict(user_agent=UA, viewport={"width": 1280, "height": 900}, locale="en-AU")
+    if STORAGE_FILE.exists():
+        ctx_kwargs["storage_state"] = str(STORAGE_FILE)
+    context = browser.new_context(**ctx_kwargs)
+    if COOKIES_TXT.exists() and not STORAGE_FILE.exists():
+        cookies = load_netscape_cookies(COOKIES_TXT)
+        LOG.info("Importing %d cookie(s) from %s", len(cookies), COOKIES_TXT)
+        context.add_cookies(cookies)
+    return browser, context
+
+
+def pending_keys(state: dict) -> list[str]:
+    """Episodes not downloaded and not skipped, oldest first."""
+    with STATE_LOCK:
+        ignored = set(state.get("ignored", []))
+        cat = [c for k, c in state["catalog"].items() if k not in state["items"] and k not in ignored]
+    cat.sort(key=lambda c: (episode_date(c), c.get("order", 0), c.get("title", "")))
+    return [c["key"] for c in cat]
+
+
+def run_scan(state: dict) -> list[str]:
+    """Check the site and update the catalog. Returns the new episodes' keys."""
+    set_status(phase="scanning", message="Opening the site", current=None)
+    with STATE_LOCK:
+        work = copy.deepcopy(state)  # the scan updates its caches on a copy
+    with sync_playwright() as p:
+        browser, context = _new_browser_context(p)
+        page = context.new_page()
+        try:
+            links = scrape_site(page, work)
+            context.storage_state(path=str(STORAGE_FILE))  # keep refreshed cookies
+            set_status(message="Listing Dropbox folders")
+            items = resolve_folders(page, links, work)
+        finally:
+            browser.close()
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # Number undated episodes in page order (oldest first) so they sort sensibly.
+    undated = [i for i in items if not i.get("date")]
+    if PAGE_ORDER == "newest_first":
+        undated.reverse()
+    order = {i["key"]: n for n, i in enumerate(undated)}
+    added = 0
+    with STATE_LOCK:
+        state["posts"], state["folders"] = work["posts"], work["folders"]
+        for it in items:
+            entry = state["catalog"].get(it["key"])
+            if entry is None:
+                entry = state["catalog"][it["key"]] = {"key": it["key"], "found_at": now}
+                added += 1
+            for k in ("url", "title", "date", "remote_name", "folder_zip", "source"):
+                if it.get(k) is not None:
+                    entry[k] = it[k]
+            if it["key"] in order:
+                entry["order"] = order[it["key"]]
+        state["last_scan_at"] = now
+    if not DRY_RUN:
+        save_state(state)
+    new = pending_keys(state)
+    LOG.info("Check finished: %d episode(s) on the site, %d not seen before, %d waiting to download",
+             len(items), added, len(new))
+    return new
+
+
+def download_one(state: dict, key: str) -> bool:
+    with STATE_LOCK:
+        item = dict(state["catalog"][key])
+    set_status(phase="downloading", message=item["title"], current=None, current_key=key)
+    try:
+        files = download(item)
+    except Cancelled:
+        LOG.info("Stopped %s", item["title"])
+        raise
+    except Exception as e:
+        LOG.error("Failed %s: %s", item["title"], e)
+        with STATE_LOCK:
+            state.setdefault("errors", {})[key] = {
+                "message": str(e), "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        save_state(state)
+        return False
+    finally:
+        set_status(current=None, current_key=None)
+    with STATE_LOCK:
+        state["items"][key] = {
+            "title": item["title"], "url": item["url"], "date": item.get("date"),
+            "file": str(files[0]), "source": item.get("source"),
+            "downloaded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            **({"files": [str(f) for f in files]} if len(files) > 1 else {}),
+        }
+        state.get("errors", {}).pop(key, None)
+    save_state(state)
+    return True
+
+
+def download_keys(state: dict, keys: list[str], limit: int = 0) -> tuple[int, int]:
+    """Download these episodes in order. Returns (downloaded, failed)."""
+    ok = failed = 0
+    for n, key in enumerate(keys):
+        if limit and n >= limit:
+            LOG.info("Reached the per-check download limit (%d); the rest wait for the next check", limit)
+            break
+        check_cancel()
+        if download_one(state, key):
+            ok += 1
+        else:
+            failed += 1
+    return ok, failed
+
+
 def main() -> int:
+    """Command-line run: one check, then download what's new (or list it with DRY_RUN=1)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     state = load_state()
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-        ctx_kwargs = dict(user_agent=UA, viewport={"width": 1280, "height": 900}, locale="en-AU")
-        if STORAGE_FILE.exists():
-            ctx_kwargs["storage_state"] = str(STORAGE_FILE)
-        context = browser.new_context(**ctx_kwargs)
-        if COOKIES_TXT.exists() and not STORAGE_FILE.exists():
-            cookies = load_netscape_cookies(COOKIES_TXT)
-            LOG.info("Importing %d cookie(s) from %s", len(cookies), COOKIES_TXT)
-            context.add_cookies(cookies)
-        page = context.new_page()
-        try:
-            links = scrape_site(page, state)
-            context.storage_state(path=str(STORAGE_FILE))  # keep refreshed cookies
-            items = resolve_folders(page, links, state)
-        finally:
-            browser.close()
-
     if not DRY_RUN:
-        save_state(state)  # keep the post/folder scan even if a long download is interrupted
-
-    new_items = [i for i in items if i["key"] not in state["items"]]
-    # Oldest first, so episode numbers go up over time: by publish date where
-    # known, then undated ones in page order (reversed if the page lists newest first).
-    dated = sorted((i for i in new_items if i.get("date")), key=lambda i: i["date"])
-    undated = [i for i in new_items if not i.get("date")]
-    if PAGE_ORDER == "newest_first":
-        undated.reverse()
-    new_items = dated + undated
-    LOG.info("%d new file(s) to download (%d already known)", len(new_items), len(items) - len(new_items))
-
-    # Give each file its episode number once and keep it, so a failed or
-    # interrupted download retries under the same name (and resumes its .part).
-    episodes: dict = state.setdefault("episodes", {})
-    for item in new_items:
-        if item["key"] not in episodes:
-            episodes[item["key"]] = state["next_episode"]
-            state["next_episode"] += 1
-        item["episode"] = episodes[item["key"]]
-    if not DRY_RUN:
-        save_state(state)
-
-    failures = 0
-    downloaded = 0
-    attempts = 0
-    for item in new_items:
-        if DRY_RUN:
-            ext = Path(item.get("remote_name", "")).suffix.lower() or ".mp4"
-            LOG.info("[dry-run] would download: %s", target_path(item, ext).relative_to(MEDIA_DIR))
-            continue
-        if MAX_DOWNLOADS and attempts >= MAX_DOWNLOADS:
-            LOG.info("MAX_DOWNLOADS_PER_RUN reached; the rest will be picked up next run")
-            break
-        attempts += 1
-        try:
-            dest = download(item)
-        except Exception as e:
-            failures += 1
-            LOG.error("Failed %s: %s", item["title"], e)
-            continue
-        state["items"][item["key"]] = {
-            "title": item["title"], "url": item["url"], "episode": item["episode"],
-            "date": item.get("date"), "file": str(dest), "source": item["source"],
-            "downloaded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-        downloaded += 1
-        save_state(state)
-
+        relocate_downloads(state)
+    try:
+        new = run_scan(state)
+    except SyncError as e:
+        LOG.error("%s", e)
+        return 2
     if DRY_RUN:
+        for key in new:
+            item = state["catalog"][key]
+            ext = Path(item.get("remote_name") or "").suffix.lower() or ".mp4"
+            zipped = ext == ".zip" or item.get("folder_zip")
+            LOG.info("[dry-run] would download%s: %s", " and unzip" if zipped else "",
+                     target_path(item, ".mp4" if zipped else ext).relative_to(MEDIA_DIR))
         LOG.info("Dry run complete; nothing downloaded and no state saved")
-    else:
-        save_state(state)  # persists folder listings even when nothing new was downloaded
-        LOG.info("Run complete: %d downloaded, %d failed", downloaded, failures)
-    return 1 if failures else 0
+        return 0
+    ok, failed = download_keys(state, new, limit=MAX_DOWNLOADS)
+    LOG.info("Run complete: %d downloaded, %d failed", ok, failed)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

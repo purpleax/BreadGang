@@ -5,18 +5,23 @@ services:
     container_name: bread-gang-sync
     restart: unless-stopped
     env_file: .env
+    ports:
+      # Web UI: http://<nas-address>:8080 (change the left number to use another port)
+      - "${WEB_PORT:-8080}:8080"
     # These can be overridden per command from the shell, e.g.
-    #   DRY_RUN=1 RUN_ONCE=1 docker compose up
+    #   DRY_RUN=1 RUN_ONCE=1 docker compose run --rm bread-gang-sync
     # (shell values win over .env; anything unset falls back to .env).
     environment:
       DRY_RUN: ${DRY_RUN:-0}
-      DEBUG_DUMP: ${DEBUG_DUMP:-0}
       RUN_ONCE: ${RUN_ONCE:-0}
-      MAX_DOWNLOADS_PER_RUN: ${MAX_DOWNLOADS_PER_RUN:-0}
+      # Shown on the Settings page so you can see where files go.
+      HOST_DOWNLOAD_PATH: ${DOWNLOAD_PATH:-${MEDIA_PATH:-}}
     volumes:
-      # Left side: the folder on your NAS that your Plex TV library points at.
-      - ${MEDIA_PATH:?set MEDIA_PATH in .env}:/media
-      # Saved login session, download ledger, debug dumps.
+      # Left side: the download folder (DOWNLOAD_PATH in .env). Every episode
+      # is saved straight into it (or into the Subfolder set in the web UI).
+      # MEDIA_PATH is the old name for this setting.
+      - ${DOWNLOAD_PATH:-${MEDIA_PATH:?set DOWNLOAD_PATH in .env}}:/media
+      # Settings, saved login session, episode catalog, debug dumps.
       - ./state:/state
     # Chromium needs more shared memory than Docker's 64 MB default.
     shm_size: 1gb

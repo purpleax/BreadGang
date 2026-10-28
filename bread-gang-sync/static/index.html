@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bread Gang Sync</title>
+<style>
+:root {
+  --bg: #f6f6f4; --panel: #ffffff; --text: #1c1c1a; --muted: #6b6b66; --line: #e4e3df;
+  --accent: #c2410c; --accent-text: #ffffff; --accent-soft: #fdeee6;
+  --ok: #15803d; --ok-soft: #e6f4ea; --warn: #b45309; --warn-soft: #fdf3e1;
+  --bad: #b91c1c; --bad-soft: #fde8e8; --info: #1d4ed8; --info-soft: #e7eefc; --idle-soft: #efefec;
+  --radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141413; --panel: #1d1d1b; --text: #ecebe7; --muted: #9b9a94; --line: #2f2f2c;
+    --accent: #f97316; --accent-text: #1a0f08; --accent-soft: #3a2113;
+    --ok: #4ade80; --ok-soft: #12301d; --warn: #fbbf24; --warn-soft: #382a0d;
+    --bad: #f87171; --bad-soft: #3b1717; --info: #93b4fb; --info-soft: #1a2541; --idle-soft: #2a2a27;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+button, input, select { font: inherit; color: inherit; }
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 16px 48px; }
+header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line); }
+header .wrap { padding-bottom: 0; }
+.top { display: flex; align-items: center; gap: 12px; padding: 14px 0 10px; flex-wrap: wrap; }
+h1 { font-size: 18px; margin: 0; letter-spacing: -0.01em; }
+.status { flex: 1; min-width: 200px; color: var(--muted); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status b { color: var(--text); font-weight: 600; }
+.btn { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 7px 14px; cursor: pointer; white-space: nowrap; }
+.btn:hover:not(:disabled) { border-color: var(--muted); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+.btn.danger { color: var(--bad); }
+.bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 0 0 10px; display: none; }
+.bar > div { height: 100%; background: var(--accent); width: 0; transition: width .6s; }
+.bar.indeterminate > div { width: 30%; animation: slide 1.2s infinite ease-in-out; }
+@keyframes slide { from { margin-left: -30%; } to { margin-left: 100%; } }
+nav { display: flex; gap: 4px; }
+nav button { border: 0; background: none; padding: 8px 12px 10px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; }
+nav button.on { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+.banner { margin: 16px 0 0; padding: 10px 14px; border-radius: var(--radius); background: var(--bad-soft); color: var(--bad); display: none; }
+.banner.warn { background: var(--warn-soft); color: var(--warn); }
+.banner a { color: inherit; font-weight: 600; }
+section { display: none; padding-top: 16px; }
+section.on { display: block; }
+.toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { border: 1px solid var(--line); background: var(--panel); border-radius: 999px; padding: 4px 12px; cursor: pointer; font-size: 14px; }
+.chip.on { background: var(--text); color: var(--bg); border-color: var(--text); }
+.chip .n { opacity: .65; margin-left: 4px; }
+.search { flex: 1; min-width: 160px; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 7px 10px; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.list { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.row { display: grid; grid-template-columns: 28px 104px 1fr auto; gap: 12px; align-items: center; padding: 10px 14px; border-top: 1px solid var(--line); cursor: pointer; }
+.row:first-child { border-top: 0; }
+.row.head { cursor: default; font-size: 13px; color: var(--muted); background: var(--bg); }
+.row:not(.head):hover { background: color-mix(in srgb, var(--accent-soft) 45%, transparent); }
+.row input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.date { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 14px; }
+.date.guess { font-style: italic; }
+.title { min-width: 0; }
+.title .t { overflow-wrap: anywhere; }
+.title .sub { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; margin-top: 2px; }
+.title .sub.err { color: var(--bad); }
+.mini { height: 3px; background: var(--line); border-radius: 2px; margin-top: 6px; overflow: hidden; }
+.mini > div { height: 100%; background: var(--accent); }
+.badge { font-size: 12.5px; padding: 2px 9px; border-radius: 999px; white-space: nowrap; background: var(--idle-soft); color: var(--muted); }
+.badge.new { background: var(--info-soft); color: var(--info); }
+.badge.downloaded { background: var(--ok-soft); color: var(--ok); }
+.badge.downloading, .badge.queued { background: var(--accent-soft); color: var(--accent); }
+.badge.failed, .badge.missing { background: var(--bad-soft); color: var(--bad); }
+.empty { padding: 32px 16px; text-align: center; color: var(--muted); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; margin-bottom: 14px; }
+.card h2 { font-size: 15px; margin: 0 0 12px; }
+.field { display: grid; grid-template-columns: 240px 1fr; gap: 6px 16px; align-items: start; padding: 8px 0; }
+.field label.l { padding-top: 7px; font-weight: 500; }
+.field .help { font-size: 13px; color: var(--muted); margin-top: 4px; }
+.field .error { font-size: 13px; color: var(--bad); margin-top: 4px; }
+.field input[type=text], .field input[type=password], .field input[type=number], .field select { width: 100%; max-width: 440px; border: 1px solid var(--line); background: var(--bg); border-radius: 8px; padding: 7px 10px; }
+.field input.bad { border-color: var(--bad); }
+.toggle { display: inline-flex; align-items: center; gap: 8px; padding-top: 6px; cursor: pointer; }
+.toggle input { width: 18px; height: 18px; accent-color: var(--accent); }
+.ro { padding-top: 7px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; overflow-wrap: anywhere; }
+.preview { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--muted); margin-top: 6px; overflow-wrap: anywhere; }
+.savebar { position: sticky; bottom: 0; background: var(--bg); padding: 12px 0; display: flex; gap: 12px; align-items: center; border-top: 1px solid var(--line); }
+.saved { color: var(--ok); font-size: 14px; }
+.log { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; height: 65vh; overflow: auto; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.log div { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log .ERROR { color: var(--bad); } .log .WARNING { color: var(--warn); }
+.log .ts { color: var(--muted); margin-right: 8px; }
+.loghead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; color: var(--muted); font-size: 14px; }
+@media (max-width: 680px) {
+  .row { grid-template-columns: 24px 1fr auto; }
+  .row .date { grid-column: 2; grid-row: 2; font-size: 12.5px; }
+  .row .title { grid-column: 2; grid-row: 1; }
+  .row .badge { grid-column: 3; grid-row: 1 / span 2; }
+  .row.head .date { display: none; }
+  .field { grid-template-columns: 1fr; }
+  .field label.l { padding-top: 0; }
+  .status { order: 3; flex-basis: 100%; white-space: normal; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="top">
+      <h1>Bread Gang Sync</h1>
+      <div class="status" id="status">Loading…</div>
+      <button class="btn danger" id="stopBtn" hidden>Stop</button>
+      <button class="btn primary" id="scanBtn">Check now</button>
+    </div>
+    <div class="bar" id="bar"><div></div></div>
+    <nav>
+      <button data-tab="episodes" class="on">Episodes</button>
+      <button data-tab="settings">Settings</button>
+      <button data-tab="activity">Activity</button>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="banner" id="banner"></div>
+
+  <section id="episodes" class="on">
+    <div class="toolbar">
+      <div class="chips" id="chips"></div>
+      <input class="search" id="search" type="search" placeholder="Search titles">
+    </div>
+    <div class="toolbar">
+      <div class="actions">
+        <button class="btn primary" id="dlBtn" disabled>Download</button>
+        <button class="btn" id="skipBtn" disabled>Skip</button>
+        <button class="btn" id="unskipBtn" disabled>Unskip</button>
+      </div>
+      <div class="status" id="selInfo" style="flex:1"></div>
+    </div>
+    <div class="list" id="list"><div class="empty">Loading episodes…</div></div>
+  </section>
+
+  <section id="settings">
+    <form id="form" autocomplete="off"></form>
+  </section>
+
+  <section id="activity">
+    <div class="loghead"><span>Recent activity</span>
+      <label class="toggle"><input type="checkbox" id="follow" checked> Follow</label></div>
+    <div class="log" id="log"></div>
+  </section>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function api(path, body) {
+  const opt = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok && !data.errors) throw new Error(data.error || r.statusText);
+  return data;
+}
+const fmtBytes = n => n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : (n / 1e6).toFixed(0) + " MB";
+function fmtWhen(iso) {
+  if (!iso) return "";
+  const d = new Date(iso), now = new Date();
+  const time = d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+  const days = Math.round((new Date(d.toDateString()) - new Date(now.toDateString())) / 864e5);
+  if (days === 0) return "today " + time;
+  if (days === 1) return "tomorrow " + time;
+  if (days === -1) return "yesterday " + time;
+  return d.toLocaleDateString([], {day: "numeric", month: "short"}) + " " + time;
+}
+
+// ---------------------------------------------------------------- tabs
+let tab = "episodes";
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  tab = b.dataset.tab;
+  document.querySelectorAll("nav button").forEach(x => x.classList.toggle("on", x === b));
+  document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id === tab));
+  if (tab === "settings") loadSettings();
+  if (tab === "activity") pollLog();
+});
+
+// ---------------------------------------------------------------- status
+let status = {}, lastVersion = -1, lastPhase = "";
+async function pollStatus() {
+  try {
+    status = await api("/api/status");
+    renderStatus();
+    if (status.version !== lastVersion || status.phase !== lastPhase || status.phase === "downloading") {
+      lastVersion = status.version; lastPhase = status.phase;
+      loadEpisodes();
+    }
+  } catch (e) { $("#status").textContent = "Can't reach the server: " + e.message; }
+  setTimeout(pollStatus, status.phase && status.phase !== "idle" ? 1000 : 4000);
+}
+function renderStatus() {
+  const s = status, busy = s.phase !== "idle";
+  let text;
+  if (s.phase === "downloading" && s.current) {
+    const c = s.current, pct = c.total ? Math.floor(c.done * 100 / c.total) : 0;
+    text = `<b>Downloading</b> ${esc(s.message)} · ${pct}% of ${fmtBytes(c.total)} · ${(c.rate / 1e6).toFixed(0)} MB/s`;
+  } else if (s.phase === "downloading") text = `<b>Downloading</b> ${esc(s.message)} · starting`;
+  else if (s.phase === "scanning") text = `<b>Checking the site</b> · ${esc(s.message)}`;
+  else if (s.phase === "renaming") text = `<b>Renaming files</b>`;
+  else {
+    const sch = s.schedule || {};
+    text = s.next_run ? `Idle · next check ${fmtWhen(s.next_run)}${sch.AUTO_DOWNLOAD ? "" : " (list only)"}` : "Idle · automatic checks are off";
+    if (s.last_scan_at) text += ` · last checked ${fmtWhen(s.last_scan_at)}`;
+  }
+  if (s.queued > 1) text += ` · ${s.queued - 1} more queued`;
+  $("#status").innerHTML = text;
+  $("#stopBtn").hidden = !busy;
+  $("#scanBtn").disabled = s.job === "scan";
+  const bar = $("#bar");
+  bar.style.display = busy ? "block" : "none";
+  const det = s.phase === "downloading" && s.current && s.current.total > 1;
+  bar.classList.toggle("indeterminate", busy && !det);
+  bar.firstElementChild.style.width = det ? (s.current.done * 100 / s.current.total) + "%" : "";
+  const banner = $("#banner");
+  if (s.needs_login) {
+    banner.className = "banner warn";
+    banner.innerHTML = 'Add your Bread Gang Plus email and password in <a href="#" onclick="document.querySelector(\'[data-tab=settings]\').click();return false">Settings</a> to start.';
+    banner.style.display = "block";
+  } else if (s.last_error) {
+    banner.className = "banner"; banner.textContent = s.last_error; banner.style.display = "block";
+  } else banner.style.display = "none";
+}
+$("#scanBtn").onclick = () => api("/api/scan", {auto: false}).then(pollNow);
+$("#stopBtn").onclick = () => api("/api/cancel", {}).then(pollNow);
+let pollTimer;
+function pollNow() { api("/api/status").then(s => { status = s; renderStatus(); loadEpisodes(); }); }
+
+// ---------------------------------------------------------------- episodes
+let episodes = [], filter = "all", selected = new Set();
+const FILTERS = [["all", "All"], ["new", "New"], ["downloaded", "Downloaded"], ["skipped", "Skipped"], ["failed", "Failed"]];
+const LABEL = {new: "New", downloaded: "Downloaded", downloading: "Downloading", queued: "Queued", skipped: "Skipped", failed: "Failed", missing: "File missing"};
+const inFilter = (e, f) => f === "all" || e.status === f || (f === "failed" && e.status === "missing") || (f === "new" && e.status === "queued");
+const selectable = e => ["new", "skipped", "failed", "missing"].includes(e.status);
+
+async function loadEpisodes() {
+  const data = await api("/api/episodes");
+  episodes = data.episodes;
+  const keys = new Set(episodes.filter(selectable).map(e => e.key));
+  selected = new Set([...selected].filter(k => keys.has(k)));
+  renderEpisodes();
+}
+function visible() {
+  const q = $("#search").value.trim().toLowerCase();
+  return episodes.filter(e => inFilter(e, filter) && (!q || e.title.toLowerCase().includes(q)));
+}
+function renderEpisodes() {
+  $("#chips").innerHTML = FILTERS.map(([f, label]) =>
+    `<button class="chip ${f === filter ? "on" : ""}" data-f="${f}">${label}<span class="n">${episodes.filter(e => inFilter(e, f)).length}</span></button>`).join("");
+  const rows = visible();
+  const sel = rows.filter(selectable);
+  const allOn = sel.length && sel.every(e => selected.has(e.key));
+  let html = `<div class="row head"><input type="checkbox" id="all" ${allOn ? "checked" : ""} ${sel.length ? "" : "disabled"} aria-label="Select all"><div class="date">Date</div><div>Episode</div><div>Status</div></div>`;
+  if (!rows.length) html += `<div class="empty">${episodes.length ? "Nothing here." : "No episodes yet. Press Check now to look at the site."}</div>`;
+  const cur = status.current;
+  for (const e of rows) {
+    let sub = "";
+    if (e.status === "downloaded") sub = `<div class="sub">${e.files.map(esc).join("<br>")}</div>`;
+    else if (e.status === "failed") sub = `<div class="sub err">${esc(e.error)}</div>`;
+    else if (e.status === "missing") sub = `<div class="sub err">The downloaded file is gone. Download it again?</div>`;
+    else if (e.zip) sub = `<div class="sub">Comes as a zip; it's unzipped after download</div>`;
+    if (e.status === "downloading" && cur && cur.total > 1) sub += `<div class="mini"><div style="width:${(cur.done * 100 / cur.total).toFixed(1)}%"></div></div>`;
+    html += `<div class="row" data-k="${esc(e.key)}">
+      <input type="checkbox" ${selected.has(e.key) ? "checked" : ""} ${selectable(e) ? "" : "disabled"} aria-label="Select">
+      <div class="date ${e.dated ? "" : "guess"}" title="${e.dated ? "Post date" : "No post date; this is when it was first found"}">${esc(e.date)}</div>
+      <div class="title"><div class="t">${esc(e.title)}</div>${sub}</div>
+      <span class="badge ${e.status}">${LABEL[e.status] || e.status}</span></div>`;
+  }
+  $("#list").innerHTML = html;
+  const picked = episodes.filter(e => selected.has(e.key));
+  $("#dlBtn").disabled = !picked.length;
+  $("#dlBtn").textContent = picked.length ? `Download ${picked.length}` : "Download";
+  $("#skipBtn").disabled = !picked.some(e => e.status !== "skipped");
+  $("#unskipBtn").disabled = !picked.some(e => e.status === "skipped");
+  $("#selInfo").textContent = picked.length ? `${picked.length} selected` : "Tick episodes to download or skip them";
+}
+$("#chips").onclick = ev => { const b = ev.target.closest(".chip"); if (b) { filter = b.dataset.f; renderEpisodes(); } };
+$("#search").oninput = renderEpisodes;
+$("#list").onclick = ev => {
+  if (ev.target.id === "all") {
+    const sel = visible().filter(selectable);
+    const on = ev.target.checked;
+    sel.forEach(e => on ? selected.add(e.key) : selected.delete(e.key));
+    return renderEpisodes();
+  }
+  const row = ev.target.closest(".row[data-k]");
+  if (!row) return;
+  const e = episodes.find(x => x.key === row.dataset.k);
+  if (!e || !selectable(e)) return;
+  selected.has(e.key) ? selected.delete(e.key) : selected.add(e.key);
+  renderEpisodes();
+};
+$("#dlBtn").onclick = async () => { const keys = [...selected]; selected.clear(); await api("/api/download", {keys}); pollNow(); };
+$("#skipBtn").onclick = async () => { const keys = [...selected]; selected.clear(); await api("/api/skip", {keys, skip: true}); pollNow(); };
+$("#unskipBtn").onclick = async () => { const keys = [...selected]; selected.clear(); await api("/api/skip", {keys, skip: false}); pollNow(); };
+
+// ---------------------------------------------------------------- settings
+let schema = [], dirty = false;
+async function loadSettings() {
+  if (dirty) return;
+  const data = await api("/api/settings");
+  schema = data.schema;
+  const groups = [...new Set(schema.map(f => f.group))];
+  let html = "";
+  for (const g of groups) {
+    html += `<div class="card" data-group="${esc(g)}"><h2>${esc(g)}</h2>`;
+    if (g === "Files") html += `<div class="field"><label class="l">Download folder</label><div><div class="ro">${esc(data.download_path)}</div><div class="help">Set with DOWNLOAD_PATH in the .env file, because Docker mounts it when the container starts.</div></div></div>`;
+    for (const f of schema.filter(f => f.group === g)) {
+      const v = data.values[f.key], id = "f_" + f.key;
+      let input;
+      if (f.type === "bool") input = `<label class="toggle"><input type="checkbox" id="${id}" name="${f.key}" ${v ? "checked" : ""}> ${esc(f.label)}</label>`;
+      else if (f.type === "choice") input = `<select id="${id}" name="${f.key}">${f.choices.map(([k, l]) => `<option value="${k}" ${k === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+      else if (f.secret) input = `<input type="password" id="${id}" name="${f.key}" placeholder="${data.secrets_set[f.key] ? "Saved. Leave blank to keep it." : ""}">`;
+      else input = `<input type="${f.type === "int" || f.type === "float" ? "number" : "text"}" ${f.type === "float" ? 'step="any"' : ""} id="${id}" name="${f.key}" value="${esc(v)}">`;
+      const label = f.type === "bool" ? "" : esc(f.label);
+      html += `<div class="field" data-key="${f.key}"><label class="l" for="${id}">${label}</label><div>${input}
+        ${f.help ? `<div class="help">${esc(f.help)}</div>` : ""}${f.key === "FILENAME_TEMPLATE" ? '<div class="preview" id="preview"></div>' : ""}<div class="error"></div></div></div>`;
+    }
+    html += `</div>`;
+  }
+  html += `<div class="savebar"><button class="btn primary" type="submit">Save settings</button><span class="saved" id="savedMsg"></span></div>`;
+  $("#form").innerHTML = html;
+  showScheduleFields(); preview();
+}
+function formValues() {
+  const out = {};
+  for (const f of schema) {
+    const el = document.getElementsByName(f.key)[0];
+    if (el) out[f.key] = f.type === "bool" ? el.checked : el.value;
+  }
+  return out;
+}
+function showScheduleFields() {
+  const mode = (document.getElementsByName("SCHEDULE_MODE")[0] || {}).value;
+  const show = {INTERVAL_HOURS: mode === "interval", DAILY_TIMES: mode === "daily", TZ: mode === "daily", AUTO_DOWNLOAD: mode !== "off", MAX_DOWNLOADS_PER_RUN: true};
+  for (const [k, on] of Object.entries(show)) {
+    const el = document.querySelector(`.field[data-key=${k}]`);
+    if (el) el.style.display = on ? "" : "none";
+  }
+}
+let previewTimer;
+function preview() {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(async () => {
+    const p = $("#preview"); if (!p) return;
+    const r = await api("/api/preview-name", {values: formValues()});
+    p.textContent = r.ok ? "Example: " + r.name : r.error;
+  }, 250);
+}
+$("#form").oninput = ev => {
+  dirty = true; $("#savedMsg").textContent = "";
+  if (["FILENAME_TEMPLATE", "SHOW_NAME", "DOWNLOAD_SUBFOLDER"].includes(ev.target.name)) preview();
+};
+$("#form").onchange = ev => { dirty = true; if (ev.target.name === "SCHEDULE_MODE") showScheduleFields(); };
+$("#form").onsubmit = async ev => {
+  ev.preventDefault();
+  document.querySelectorAll(".field .error").forEach(e => e.textContent = "");
+  document.querySelectorAll(".field input").forEach(e => e.classList.remove("bad"));
+  const r = await api("/api/settings", {values: formValues()});
+  if (!r.ok) {
+    for (const [k, msg] of Object.entries(r.errors || {})) {
+      const f = document.querySelector(`.field[data-key=${k}]`);
+      if (f) { f.querySelector(".error").textContent = msg; const i = f.querySelector("input"); if (i) i.classList.add("bad"); }
+    }
+    $("#savedMsg").textContent = "";
+    const first = document.querySelector(".field .error:not(:empty)");
+    if (first) first.closest(".field").scrollIntoView({block: "center"});
+    return;
+  }
+  dirty = false;
+  await loadSettings();
+  $("#savedMsg").textContent = "Saved";
+  pollNow();
+};
+
+// ---------------------------------------------------------------- activity
+let logSeq = 0;
+async function pollLog() {
+  if (tab !== "activity") return;
+  const data = await api("/api/log?after=" + logSeq);
+  const box = $("#log");
+  for (const l of data.lines) {
+    logSeq = l.seq;
+    const d = document.createElement("div");
+    d.className = l.level;
+    d.innerHTML = `<span class="ts">${new Date(l.t * 1000).toLocaleTimeString()}</span>${esc(l.msg)}`;
+    box.appendChild(d);
+  }
+  while (box.childElementCount > 2000) box.firstChild.remove();
+  if (data.lines.length && $("#follow").checked) box.scrollTop = box.scrollHeight;
+  setTimeout(pollLog, 1500);
+}
+
+pollStatus();
+</script>
+</body>
+</html>

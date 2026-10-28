@@ -1,45 +1,63 @@
-# Bread Gang Plus → Plex sync
+# Bread Gang Plus sync
 
-A small Docker container that periodically logs in to Bread Gang Plus, finds
-every Dropbox link on the members-only `/uncut` page, downloads any episode it
-has not seen before into a Plex-friendly TV-show folder on your NAS, and goes
-back to sleep.
+A Docker container with a small web UI that logs in to Bread Gang Plus, finds
+every episode on the members-only `/uncut` page, and downloads them from
+Dropbox into one folder on your NAS:
 
 ```
-MEDIA_PATH/
-└── Bread Gang Uncut/
-    └── Season 01/
-        ├── Bread Gang Uncut - s01e01 - Rio $1000 a day PATREON.mp4
-        ├── ...
-        ├── Bread Gang Uncut - s01e27 - $1000 a Day in Mykonos.mp4
-        └── Bread Gang Uncut - s01e32 - Juzzy's Bachelor Party in Medellin.mp4
+DOWNLOAD_PATH/
+├── 2026-04-29-Bread Gang Uncut - Aussie Roadtrip UNCUT.mp4
+├── 2026-04-29-Bread Gang Uncut - $20 vs $1000 Kuta, Bali extended.mp4
+├── ...
+└── 2026-10-25-Bread Gang Uncut - JUZZYS MEDELLIN BACHELOR PARTY!.mp4
 ```
 
-How it works:
+The date is the post's publish date. The pattern can be changed in Settings.
+
+## The web UI
+
+Open `http://<nas-address>:8080`.
+
+- **Episodes**: every episode found on the site, newest first, with its
+  status: New, Queued, Downloading, Downloaded, Skipped, Failed, or File
+  missing. Tick episodes and press **Download**, or **Skip** the ones you
+  never want, so automatic downloads leave them alone. **Check now** looks at
+  the site straight away; **Stop** halts the current download, keeping what
+  has arrived so it resumes later.
+- **Settings**: login, schedule, file naming and download options. Changes
+  apply from the next check or download. Changing the file name pattern,
+  show name or subfolder renames the files already downloaded to match.
+- **Activity**: the live log.
+
+Schedule options: check every few hours, or at set times each day in your
+time zone, or only when you press Check now. With **Download new episodes
+automatically** off, checks only add new episodes to the list for you to
+pick from.
+
+## How it works
 
 1. Headless Chromium (Playwright) opens the page. If the Wix login dialog
    appears it logs in with your email/password and saves the session, so later
-   runs normally skip the login.
-2. The `/uncut` page is a blog feed: one post per episode. Each post links to
-   a Dropbox *folder* that holds the episode's video. New posts are opened to
-   read that link; posts already read are remembered in `state/state.json`
-   and not opened again.
-3. Each folder it has not fully handled yet is opened as a public Dropbox page
-   (no Dropbox account needed) to list the video files inside, including
-   subfolders. Empty folders (a post published before the video was uploaded)
-   are checked again on every run.
-4. Each new file is downloaded straight from Dropbox in 32 MB pieces over 8
-   connections at once, because Dropbox caps each single connection at about
-   10 MB/s. Finished pieces are recorded next to the `.part` file, so an
-   interrupted download resumes where it stopped. A download is refused up
-   front if the disk doesn't have room for it.
-5. The episode title is the post title. A folder holding many videos (the
-   "The Archives" post) yields one episode per file, titled by file name.
-   Episodes are numbered oldest post first.
-
-Timing: the first run reads every post, which takes a few minutes. After that
-a run only reads the feed and any new posts, typically under two minutes
-before downloading starts.
+   checks normally skip the login.
+2. The `/uncut` page is a blog feed with one post per episode. Each post links
+   to a Dropbox folder holding the video. New posts are opened once to read
+   that link. Posts already read are remembered in `state/state.json`.
+3. Each Dropbox folder not fully handled yet is opened as a public Dropbox page
+   (no Dropbox account needed) to list the videos inside, scrolling long
+   folders and going into nested folders. "The Archives" post is one folder
+   holding 45 older episodes, each in its own subfolder. Those are titled by
+   their subfolder name.
+4. A new video is downloaded straight from Dropbox in 32 MB pieces over 8
+   connections, because Dropbox caps each connection at about 10 MB/s.
+   Finished pieces are recorded next to the `.part` file, so a stopped or
+   interrupted download resumes. A download is refused up front if the disk
+   lacks room.
+5. **Zips**: Dropbox hands out a folder as a zip, and some posts link zip
+   files. Any download that turns out to be a zip, whether by name, by type,
+   or by its first bytes, is unzipped. Its video is saved under the episode's
+   name, and the zip is deleted. A zip holding several videos becomes
+   `... - pt1.mp4`, `... - pt2.mp4`. A zip with no video in it is left in
+   place and reported as Failed.
 
 ## Setup
 
@@ -54,55 +72,53 @@ NAS share).
    cp .env.example .env
    ```
 
-   Edit `.env` and set at least `SITE_EMAIL`, `SITE_PASSWORD` and
-   `MEDIA_PATH` (the folder your Plex TV library points at). Set `PUID`/`PGID`
-   to the user that owns your media files (`id -u`, `id -g` over SSH).
-3. Do a dry run first so you can see what it finds without downloading:
+   In `.env`, set `DOWNLOAD_PATH` to the folder the episodes should go in, and
+   set `WEB_PASSWORD`, because the web UI can see your site login. The rest
+   can be set in the web UI.
+3. Start it:
 
    ```bash
-   docker compose build
-   DRY_RUN=1 DEBUG_DUMP=1 RUN_ONCE=1 docker compose run --rm bread-gang-sync
+   docker compose up -d --build
    ```
 
-   The log lists every link it found and the file name each would get.
-   `state/debug/` gets the rendered HTML, a full-page screenshot and a
-   `*.found.json` of the links, which is what to look at if the list is empty
-   or the titles look wrong.
-4. If the list looks right, start it for real:
+4. Open `http://<nas-address>:8080`, fill in Settings, and press
+   **Check now**. With automatic downloads on, the first check queues the
+   whole back catalog: about 60 episodes of 5 to 12 GB each, several hundred GB in all. To pick episodes
+   yourself, turn automatic downloads off first, or set **Most downloads per
+   check** to pace it.
 
-   ```bash
-   docker compose up -d
-   ```
+Settings live in `state/settings.json`, which the UI writes and which is
+readable only by its owner. Values there override `.env`. `DOWNLOAD_PATH`,
+`WEB_PORT` and `WEB_PASSWORD` stay in `.env`, because Docker reads them when
+the container starts.
 
-   The first run backfills everything. Episode numbers are assigned oldest
-   first (the site lists newest first; flip `PAGE_ORDER` if that is wrong).
-   Later runs only download new links. Use `MAX_DOWNLOADS_PER_RUN` if you want
-   to pace the initial backfill.
-5. Watch it:
-
-   ```bash
-   docker compose logs -f
-   ```
+To change where files go, edit `DOWNLOAD_PATH` and run
+`docker compose up -d` again. Move the existing files across yourself.
 
 ## Plex
 
-Create a **TV Shows** library pointed at `MEDIA_PATH` and, under Advanced,
-set the agent to **Personal Media Shows**. That agent takes the show, season
-and episode title from the file name, which is what you want for content that
-is not in TheTVDB. If you already have a TV library using the normal agent,
-add the folder as a separate library instead, otherwise Plex will try (and
-fail) to match "Bread Gang Uncut" online.
+Plex's **TV Shows** libraries expect the show name first and a season folder,
+so date-first files in one folder won't match there. Two options:
 
-Plex notices new files on its own if "Scan my library automatically" is on;
-otherwise set a periodic scan or trigger one after the container's interval.
+- Add the folder as an **Other Videos** library, which lists each file by its
+  name. This fits the default naming.
+- Use a TV Shows library with the **Personal Media Shows** agent, and set the
+  file name pattern to `{show} - {date} - {title}` with Subfolder set to
+  `Bread Gang Uncut`. Plex then reads each file as a date-based episode.
 
-Naming options (`NAMING` in `.env`):
+## Command-line runs
 
-- `sequential` (default): `Show - s01e07 - Title.mp4`, numbered by post
-  publish date on the initial backfill, then in order of appearance.
-- `date`: `Show - 2026-10-28 - Title.mp4` in a `Season 2026` folder, using
-  the post's publish date. Not recommended here: the archive post holds many
-  videos under one date, and Plex merges same-date files into one episode.
+For testing without the UI, one check plus downloads, then exit:
+
+```bash
+RUN_ONCE=1 docker compose run --rm bread-gang-sync
+```
+
+To list what would be downloaded without downloading or saving anything:
+
+```bash
+DRY_RUN=1 RUN_ONCE=1 docker compose run --rm bread-gang-sync
+```
 
 ## Cookie login (Google / Facebook accounts)
 
@@ -112,39 +128,33 @@ in through Google or Facebook:
 1. In your desktop browser, log in to breadgangplus.com.au.
 2. Export cookies for that site in Netscape `cookies.txt` format (for example
    with the "Get cookies.txt LOCALLY" extension).
-3. Save it as `state/cookies.txt`. Leave `SITE_EMAIL`/`SITE_PASSWORD` empty.
+3. Save it as `state/cookies.txt` and leave the email/password empty.
 
-The container imports the cookies on its first run and keeps the session in
+The cookies are imported on the next check, and the session is kept in
 `state/storage.json` after that. If the session eventually expires, delete
-`state/storage.json`, export a fresh `cookies.txt`, and restart.
+`state/storage.json`, export a fresh `cookies.txt`, and check again.
 
 ## Troubleshooting
 
 - **"Login did not complete"**: wrong credentials, or Wix showed a captcha.
-  Run once with `DEBUG_DUMP=1` and look at the screenshot in `state/debug/`.
-  Cookie login (above) sidesteps the login form entirely.
+  Turn on **Save page dumps** in Settings, check again, and look at the
+  screenshot in `state/debug/`. Cookie login (above) skips the form entirely.
 - **"Redirected to /paywall"**: the account has no active plan.
-- **Found 0 links**: check `state/debug/*.found.json` and the HTML dump. The
-  links may be on a sub-page the follower does not recognise; the pattern it
-  follows is `FOLLOW_PATH_RE` near the top of `sync.py`, or set
-  `START_URL` to the page that actually holds the links.
-- **Dropbox returned a web page instead of a file**: the share link was
-  removed or password-protected.
-- **"Dropbox folder is empty"**: the post went up before the video did. The
-  folder is re-checked every run, so nothing to do.
-- **A folder lists 0 files but you can see one on Dropbox**: its extension is
-  not in `VIDEO_EXTS`; add it in `.env`.
-- **Files owned by root on the NAS**: set `PUID`/`PGID` in `.env`.
-- **Wrong titles or numbering**: edit `state/state.json` (it is plain JSON),
-  rename the file on disk to match, and Plex will pick up the change.
-- **Re-download everything**: stop the container, delete `state/state.json`,
-  start it again.
-- **A post was edited and now has a different Dropbox link**: run once with
-  `RESCAN_POSTS=1` to re-read every post.
-- **Downloads slower than expected**: Dropbox caps each connection, so raise
-  `DOWNLOAD_CONNECTIONS` (e.g. 12). If the NAS struggles, lower it.
-- **"not enough disk space"**: free up space on the media share; the download
-  is retried on the next run.
+- **An episode is missing**: turn on **Re-read every post** and **Re-open
+  finished Dropbox folders**, check again, then turn them back off.
+- **"Dropbox folder is empty"** in Activity: the post went up before the
+  video did. It's checked again every time.
+- **A folder has a video in a format that isn't picked up**: add its
+  extension to **Video file types**.
+- **Files owned by root on the NAS**: set the owner user and group IDs in
+  Settings.
+- **Downloads slower than expected**: raise **Connections per download**,
+  e.g. to 12. If the NAS struggles, lower it.
+- **"not enough disk space"**: free up space; the episode shows as Failed and
+  can be downloaded again from the list. A zip needs room for itself and its
+  video until it's unzipped.
+- **File missing**: the downloaded file was moved or deleted. Tick it and
+  press Download to fetch it again.
 
 ## A note on terms of use
 
