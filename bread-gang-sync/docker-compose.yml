@@ -15,12 +15,11 @@ services:
       DRY_RUN: ${DRY_RUN:-0}
       RUN_ONCE: ${RUN_ONCE:-0}
       # Shown on the Settings page so you can see where files go.
-      HOST_DOWNLOAD_PATH: ${DOWNLOAD_PATH:-${MEDIA_PATH:-}}
+      HOST_DOWNLOAD_PATH: ${DOWNLOAD_PATH:-}
     volumes:
       # Left side: the download folder (DOWNLOAD_PATH in .env). Every episode
       # is saved straight into it (or into the Subfolder set in the web UI).
-      # MEDIA_PATH is the old name for this setting.
-      - ${DOWNLOAD_PATH:-${MEDIA_PATH:?set DOWNLOAD_PATH in .env}}:/media
+      - ${DOWNLOAD_PATH:?set DOWNLOAD_PATH in .env}:/media
       # Settings, saved login session, episode catalog, debug dumps.
       - ./state:/state
     # Chromium needs more shared memory than Docker's 64 MB default.
