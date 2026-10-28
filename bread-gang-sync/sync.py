@@ -826,11 +826,11 @@ MAX_FOLDER_DEPTH = 4
 
 
 # The folder page embeds its listing as base64-encoded protobuf. Each entry
-# is a message with the file name in field 3 and the time it was added or
-# last modified, in Unix seconds, in field 8 (what Dropbox shows as
-# "Modified"). There is no schema to go by, so this only accepts entries that
-# have a text name and a plausible timestamp, and the caller falls back to
-# the post date when a file has none.
+# is a message with the size in bytes in field 2, the file name in field 3
+# and the time it was added or last modified, in Unix seconds, in field 8
+# (what Dropbox shows as "Modified"). There is no schema to go by, so this
+# only accepts entries that have a text name and a plausible timestamp, and
+# the caller falls back to the post date when a file has none.
 _B64_BLOB_RE = re.compile(r"[A-Za-z0-9+/_-]{200,}={0,2}")
 
 
@@ -870,15 +870,16 @@ def _pb_message(b: bytes) -> dict[int, list]:
     return out
 
 
-def _pb_entries(b: bytes, found: dict[str, int], depth: int = 0) -> None:
+def _pb_entries(b: bytes, found: dict[str, dict], depth: int = 0) -> None:
     try:
         m = _pb_message(b)
     except (ValueError, IndexError):
         return
-    name, ts = (m.get(3) or [None])[0], (m.get(8) or [None])[0]
+    name, ts, size = (m.get(3) or [None])[0], (m.get(8) or [None])[0], (m.get(2) or [None])[0]
     if isinstance(name, bytes) and isinstance(ts, int) and 1_200_000_000 < ts < 2_000_000_000:
         try:
-            found.setdefault(" ".join(name.decode("utf-8").split()), ts)  # as the page shows it
+            found.setdefault(" ".join(name.decode("utf-8").split()),  # as the page shows it
+                             {"ts": ts, "size": size if isinstance(size, int) and size > 0 else None})
         except UnicodeDecodeError:
             pass
     if depth < 8:
@@ -888,10 +889,10 @@ def _pb_entries(b: bytes, found: dict[str, int], depth: int = 0) -> None:
                     _pb_entries(v, found, depth + 1)
 
 
-def dropbox_file_times(html: str) -> dict[str, int]:
-    """File name (whitespace collapsed, as rendered) -> modified time (Unix
-    seconds), from a Dropbox folder page's HTML."""
-    found: dict[str, int] = {}
+def dropbox_file_info(html: str) -> dict[str, dict]:
+    """File name (whitespace collapsed, as rendered) -> {ts: modified time in
+    Unix seconds, size: bytes or None}, from a Dropbox folder page's HTML."""
+    found: dict[str, dict] = {}
     for m in _B64_BLOB_RE.finditer(html):
         s = m.group(0).replace("-", "+").replace("_", "/")
         try:
@@ -949,10 +950,10 @@ def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None =
     seen.add(key)
     response = page.goto(url, wait_until="domcontentloaded", timeout=60000)
     try:
-        times = dropbox_file_times(response.text()) if response else {}
+        info = dropbox_file_info(response.text()) if response else {}
     except Exception as e:
         LOG.debug("Could not read file dates from %s: %s", url, e)
-        times = {}
+        info = {}
     rows_or_empty = page.locator('a[href*="/scl/fo/"]').or_(page.get_by_text(re.compile(r"this folder is empty", re.I)))
     try:
         rows_or_empty.first.wait_for(state="visible", timeout=25000)
@@ -970,8 +971,9 @@ def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None =
             continue
         name = row["text"]
         if is_video_name(name) or Path(name).suffix.lower() == ".zip":
+            meta = info.get(" ".join(name.split())) or {}
             files.append({"url": href, "name": name, "folder": label,
-                          "modified_ts": times.get(" ".join(name.split()))})
+                          "modified_ts": meta.get("ts"), "size": meta.get("size")})
         elif Path(name).suffix.lower() in OTHER_FILE_EXTS:
             continue
         elif dropbox_kind(href) == "folder" and _is_child_folder(url, href):
@@ -989,6 +991,11 @@ def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None =
     return files
 
 
+# Bump when listings gain a field, so folders are opened once more to fill it
+# in (1: file dates, 2: file sizes for duplicate detection).
+LISTING_VERSION = 2
+
+
 def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
     """Expand folder links into file items. Folders whose files are all already
     downloaded are not re-opened unless RECHECK_FOLDERS=1."""
@@ -999,7 +1006,7 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
     # (the most specific post), then the better title, then the first found.
     candidates: dict[str, tuple[tuple[int, int, int], dict]] = {}
     # Folders listed before file dates were read are opened once more for them.
-    recheck = RECHECK_FOLDERS or not state.get("file_dates_read")
+    recheck = RECHECK_FOLDERS or state.get("listing_version", 0) < LISTING_VERSION
 
     def offer(key: str, n_files: int, order: int, item: dict) -> None:
         rank = (n_files, -item.get("quality", 0), order)
@@ -1035,7 +1042,8 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
                 title = sanitize(f"{title} - {Path(f['name']).stem}")
             offer(fkey, len(files), order, {**link, "key": fkey, "url": f["url"], "kind": "file", "title": title,
                                             "folder_key": link["key"], "remote_name": f["name"],
-                                            "modified_ts": f.get("modified_ts"),
+                                            "modified_ts": f.get("modified_ts"), "size": f.get("size"),
+                                            "folder_count": len(files),
                                             "folder_zip": f.get("folder_zip", False)})
         LOG.info("  %d video file(s): %s", len(files), ", ".join(f["name"] for f in files) or "-")
         state["folders"][link["key"]] = {
@@ -1493,11 +1501,39 @@ def reset_episodes(state: dict, keys: list[str], delete_files: bool) -> int:
     return n
 
 
+def mark_duplicates(state: dict) -> None:
+    """Flag episodes that are the same Dropbox file reached through another
+    post (same name, modified time and size; e.g. a "Hall of Fame" repost of
+    an Archives episode). One copy of each is kept: the downloaded one if
+    any, else the one from the post with the fewest videos (the dedicated
+    post rather than The Archives), else the first found. The others get
+    duplicate_of = <kept key> and are left out of automatic downloads."""
+    with STATE_LOCK:
+        groups: dict[tuple, list[dict]] = {}
+        for c in state["catalog"].values():
+            if c.get("remote_name") and c.get("modified_ts") and c.get("size"):
+                sig = (" ".join(c["remote_name"].lower().split()), c["modified_ts"], c["size"])
+                groups.setdefault(sig, []).append(c)
+            else:
+                c.pop("duplicate_of", None)
+        for group in groups.values():
+            group.sort(key=lambda c: (c["key"] not in state["items"], c.get("folder_count") or 999,
+                                      c.get("found_at") or "", c["key"]))
+            keep = group[0]
+            keep.pop("duplicate_of", None)
+            for c in group[1:]:
+                if c.get("duplicate_of") != keep["key"]:
+                    LOG.info("'%s' is the same video as '%s'; only one will be downloaded",
+                             c.get("title"), keep.get("title"))
+                c["duplicate_of"] = keep["key"]
+
+
 def pending_keys(state: dict) -> list[str]:
-    """Episodes not downloaded and not skipped, oldest first."""
+    """Episodes not downloaded, not skipped and not duplicates, oldest first."""
     with STATE_LOCK:
         ignored = set(state.get("ignored", []))
-        cat = [c for k, c in state["catalog"].items() if k not in state["items"] and k not in ignored]
+        cat = [c for k, c in state["catalog"].items()
+               if k not in state["items"] and k not in ignored and not c.get("duplicate_of")]
     cat.sort(key=lambda c: (episode_date(c), c.get("order", 0), c.get("title", "")))
     return [c["key"] for c in cat]
 
@@ -1532,13 +1568,16 @@ def run_scan(state: dict) -> list[str]:
             if entry is None:
                 entry = state["catalog"][it["key"]] = {"key": it["key"], "found_at": now}
                 added += 1
-            for k in ("url", "title", "date", "remote_name", "folder_zip", "source", "modified_ts"):
+            for k in ("url", "title", "date", "remote_name", "folder_zip", "source", "modified_ts",
+                      "size", "folder_count"):
                 if it.get(k) is not None:
                     entry[k] = it[k]
             if it["key"] in order:
                 entry["order"] = order[it["key"]]
         state["last_scan_at"] = now
-        state["file_dates_read"] = True
+        state.pop("file_dates_read", None)
+        state["listing_version"] = LISTING_VERSION
+        mark_duplicates(state)
     if not DRY_RUN:
         save_state(state)
         relocate_downloads(state)  # dates or titles may have changed

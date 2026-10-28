@@ -214,6 +214,8 @@ class Engine:
                     st = "queued"
                 elif key in ignored:
                     st = "skipped"
+                elif c.get("duplicate_of"):
+                    st = "duplicate"
                 elif key in errors:
                     st = "failed"
                 else:
@@ -224,6 +226,8 @@ class Engine:
                     "files": [Path(f).name for f in files],
                     "zip": bool(c.get("folder_zip") or (c.get("remote_name") or "").lower().endswith(".zip")),
                     "error": (errors.get(key) or {}).get("message", "") if st == "failed" else "",
+                    "duplicate_of": (self.state["catalog"].get(c.get("duplicate_of")) or {}).get("title", "")
+                    if st == "duplicate" else "",
                     "found_at": c.get("found_at"), "order": c.get("order", 0),
                 })
         out.sort(key=lambda e: (e["date"], e["order"], e["title"]), reverse=True)

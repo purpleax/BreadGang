@@ -256,10 +256,10 @@ function pollNow() { api("/api/status").then(s => { status = s; renderStatus(); 
 // ---------------------------------------------------------------- episodes
 let episodes = [], filter = "all", selected = new Set();
 const FILTERS = [["all", "All"], ["new", "New"], ["downloaded", "Downloaded"], ["skipped", "Skipped"], ["failed", "Failed"]];
-const LABEL = {new: "New", downloaded: "Downloaded", downloading: "Downloading", queued: "Queued", skipped: "Skipped", failed: "Failed", missing: "File missing"};
-const inFilter = (e, f) => f === "all" || e.status === f || (f === "failed" && e.status === "missing") || (f === "new" && e.status === "queued");
-const selectable = e => ["new", "skipped", "failed", "missing", "downloaded"].includes(e.status);
-const canDownload = e => ["new", "skipped", "failed", "missing"].includes(e.status);
+const LABEL = {new: "New", downloaded: "Downloaded", downloading: "Downloading", queued: "Queued", skipped: "Skipped", failed: "Failed", missing: "File missing", duplicate: "Duplicate"};
+const inFilter = (e, f) => f === "all" || e.status === f || (f === "failed" && e.status === "missing") || (f === "new" && e.status === "queued") || (f === "skipped" && e.status === "duplicate");
+const selectable = e => ["new", "skipped", "failed", "missing", "downloaded", "duplicate"].includes(e.status);
+const canDownload = e => ["new", "skipped", "failed", "missing", "duplicate"].includes(e.status);
 const canSkip = e => ["new", "failed"].includes(e.status);
 const canReset = e => ["downloaded", "missing", "failed"].includes(e.status);
 
@@ -291,6 +291,7 @@ function renderEpisodes() {
     if (e.status === "downloaded") sub = `<div class="sub">${e.files.map(esc).join("<br>")}</div>`;
     else if (e.status === "failed") sub = `<div class="sub err">${esc(e.error)}</div>`;
     else if (e.status === "missing") sub = `<div class="sub err">The downloaded file is gone. Download it again?</div>`;
+    else if (e.status === "duplicate") sub = `<div class="sub">Same video as “${esc(e.duplicate_of)}”, so it isn't downloaded twice</div>`;
     else if (e.zip) sub = `<div class="sub">Comes as a zip; it's unzipped after download</div>`;
     if (e.status === "downloading" && cur && cur.total > 1) sub += `<div class="mini"><div style="width:${(cur.done * 100 / cur.total).toFixed(1)}%"></div></div>`;
     html += `<div class="row" data-k="${esc(e.key)}">

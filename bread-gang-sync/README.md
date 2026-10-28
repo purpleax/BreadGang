@@ -23,8 +23,8 @@ and the name pattern can be changed there too.
 Open `http://<nas-address>:8080`.
 
 - **Episodes**: every episode found on the site, newest first, with its
-  status: New, Queued, Downloading, Downloaded, Skipped, Failed, or File
-  missing. Tick episodes and press **Download**, or **Skip** the ones you
+  status: New, Queued, Downloading, Downloaded, Skipped, Duplicate, Failed,
+  or File missing. Tick episodes and press **Download**, or **Skip** the ones you
   never want, so automatic downloads leave them alone. **Reset** makes a
   downloaded episode look never downloaded. You can keep its file, which a
   later download replaces, or delete it. **Check now** looks at
@@ -58,7 +58,11 @@ pick from.
    Finished pieces are recorded next to the `.part` file, so a stopped or
    interrupted download resumes. A download is refused up front if the disk
    lacks room.
-5. **Zips**: Dropbox hands out a folder as a zip, and some posts link zip
+5. **Duplicates**: when two posts lead to the same Dropbox file (same name,
+   date and size), only one is downloaded. For example, "Hall of Fame
+   Medellin" reposts an Archives episode. The other copy shows as
+   Duplicate, under the Skipped filter, and can still be downloaded by hand.
+6. **Zips**: Dropbox hands out a folder as a zip, and some posts link zip
    files. Any download that turns out to be a zip, whether by name, by type,
    or by its first bytes, is unzipped. Its video is saved under the episode's
    name, and the zip is deleted. A zip holding several videos becomes
