@@ -1,0 +1,22 @@
+services:
+  bread-gang-sync:
+    build: .
+    image: bread-gang-sync:latest
+    container_name: bread-gang-sync
+    restart: unless-stopped
+    env_file: .env
+    # These can be overridden per command from the shell, e.g.
+    #   DRY_RUN=1 RUN_ONCE=1 docker compose up
+    # (shell values win over .env; anything unset falls back to .env).
+    environment:
+      DRY_RUN: ${DRY_RUN:-0}
+      DEBUG_DUMP: ${DEBUG_DUMP:-0}
+      RUN_ONCE: ${RUN_ONCE:-0}
+      MAX_DOWNLOADS_PER_RUN: ${MAX_DOWNLOADS_PER_RUN:-0}
+    volumes:
+      # Left side: the folder on your NAS that your Plex TV library points at.
+      - ${MEDIA_PATH:?set MEDIA_PATH in .env}:/media
+      # Saved login session, download ledger, debug dumps.
+      - ./state:/state
+    # Chromium needs more shared memory than Docker's 64 MB default.
+    shm_size: 1gb
