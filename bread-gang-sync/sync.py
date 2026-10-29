@@ -998,7 +998,7 @@ LISTING_VERSION = 2
 
 def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
     """Expand folder links into file items. Folders whose files are all already
-    downloaded are not re-opened unless RECHECK_FOLDERS=1."""
+    downloaded, skipped or duplicates are not re-opened unless RECHECK_FOLDERS=1."""
     # The same file can be reached from several links (an "archives" post
     # linking a parent folder that holds every episode's subfolder, or the feed
     # and the post carrying the same folder link with different query strings).
@@ -1014,14 +1014,19 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
         if cur is None or rank < cur[0]:
             candidates[key] = (rank, item)
 
+    # A duplicate counts as done: its other copy is the one downloaded, so a
+    # folder holding one (The Archives) would otherwise be re-opened forever.
+    done = set(state["items"]) | set(state.get("ignored", [])) \
+        | {k for k, c in state.get("catalog", {}).items() if c.get("duplicate_of")}
+    finished = 0
     for order, link in enumerate(links):
         if link["kind"] == "file":
             offer(link["key"], 1, order, link)
             continue
         known = state["folders"].get(link["key"])
-        done = set(state["items"]) | set(state.get("ignored", []))
         if known and not recheck and known.get("file_keys") \
                 and all(k in done for k in known["file_keys"]):
+            finished += 1
             continue  # nothing new to do for this folder
         check_cancel()
         LOG.info("Listing Dropbox folder for '%s'", link["title"])
@@ -1050,6 +1055,8 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
             "title": link["title"], "url": link["url"], "file_keys": file_keys,
             "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
+    if finished:
+        LOG.info("Skipped %d Dropbox folder(s) whose videos are all downloaded", finished)
     return [c[1] for c in sorted(candidates.values(), key=lambda c: c[0][2])]
 
 
@@ -1582,8 +1589,8 @@ def run_scan(state: dict) -> list[str]:
         save_state(state)
         relocate_downloads(state)  # dates or titles may have changed
     new = pending_keys(state)
-    LOG.info("Check finished: %d episode(s) on the site, %d not seen before, %d waiting to download",
-             len(items), added, len(new))
+    LOG.info("Check finished: %d episode(s) in the list, %d not seen before, %d waiting to download",
+             len(state["catalog"]), added, len(new))
     return new
 
 

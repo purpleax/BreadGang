@@ -52,7 +52,8 @@ pick from.
    (no Dropbox account needed) to list the videos inside, scrolling long
    folders and going into nested folders. "The Archives" post is one folder
    holding 45 older episodes, each in its own subfolder. Those are titled by
-   their subfolder name.
+   their subfolder name. Once every video in a folder is downloaded, skipped
+   or a duplicate, later checks don't open that folder again.
 4. A new video is downloaded straight from Dropbox in 32 MB pieces over 8
    connections, because Dropbox caps each connection at about 10 MB/s.
    Finished pieces are recorded next to the `.part` file, so a stopped or
