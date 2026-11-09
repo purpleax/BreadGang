@@ -1011,6 +1011,17 @@ def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None =
 LISTING_VERSION = 2
 
 
+def folder_file_title(link: dict, name: str, folder: str | None, n_files: int) -> str:
+    """Title for one video in a folder linked from a post."""
+    if n_files > 3:                 # an archive dump: one episode per file, titled by its folder
+        return sanitize(folder or Path(name).stem)
+    if not link.get("quality"):     # no title from the site, only the link's ID
+        return sanitize(Path(name).stem)
+    if n_files > 1:                 # a multi-part episode
+        return sanitize(f"{link['title']} - {Path(name).stem}")
+    return link["title"]
+
+
 def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
     """Expand folder links into file items. Folders whose files are all already
     downloaded, skipped or duplicates are not re-opened unless RECHECK_FOLDERS=1."""
@@ -1041,8 +1052,21 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
         known = state["folders"].get(link["key"])
         if known and not recheck and known.get("file_keys") \
                 and all(k in done for k in known["file_keys"]):
+            # Nothing new to fetch, but the post may have been read properly
+            # since (a better title), so pass its videos on from the catalog.
             finished += 1
-            continue  # nothing new to do for this folder
+            n = len(known["file_keys"])
+            for fkey in known["file_keys"]:
+                c = state.get("catalog", {}).get(fkey)
+                if not c or not c.get("url"):
+                    continue
+                title = c.get("title") if n > 3 else \
+                    folder_file_title(link, c.get("remote_name") or c.get("title", ""), None, n)
+                offer(fkey, n, order, {**link, "key": fkey, "url": c["url"], "kind": "file", "title": title,
+                                       "folder_key": link["key"], "remote_name": c.get("remote_name"),
+                                       "modified_ts": c.get("modified_ts"), "size": c.get("size"),
+                                       "folder_count": n, "folder_zip": c.get("folder_zip", False)})
+            continue
         check_cancel()
         LOG.info("Listing Dropbox folder for '%s'", link["title"])
         set_status(message=f"Listing Dropbox folder: {link['title']}")
@@ -1055,13 +1079,7 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
         for f in files:
             fkey = normalize_dropbox(f["url"])
             file_keys.append(fkey)
-            title = link["title"]
-            if len(files) > 3:      # an archive dump: one episode per file, titled by its folder
-                title = sanitize(f.get("folder") or Path(f["name"]).stem)
-            elif not link.get("quality"):  # no title from the site, only the link's ID
-                title = sanitize(Path(f["name"]).stem)
-            elif len(files) > 1:    # a multi-part episode
-                title = sanitize(f"{title} - {Path(f['name']).stem}")
+            title = folder_file_title(link, f["name"], f.get("folder"), len(files))
             offer(fkey, len(files), order, {**link, "key": fkey, "url": f["url"], "kind": "file", "title": title,
                                             "folder_key": link["key"], "remote_name": f["name"],
                                             "modified_ts": f.get("modified_ts"), "size": f.get("size"),
@@ -1073,7 +1091,7 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
             "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
     if finished:
-        LOG.info("Skipped %d Dropbox folder(s) whose videos are all downloaded", finished)
+        LOG.info("Skipped listing %d Dropbox folder(s) whose videos are all downloaded", finished)
     return [c[1] for c in sorted(candidates.values(), key=lambda c: c[0][2])]
 
 
