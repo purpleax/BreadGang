@@ -758,25 +758,40 @@ def scrape_site(page: Page, state: dict) -> list[dict]:
     LOG.info("Feed lists %d post(s), %d known in all: reading %d, %d from cache",
              in_feed, len(post_urls), len(to_read), len(post_urls) - len(to_read))
 
+    def read_post(url: str) -> None:
+        check_cancel()
+        set_status(message=f"Reading post {urlparse(url).path}")
+        open_site_page(page, url, is_start=False)
+        pdata = extract_from_all_frames(page)
+        dump_debug(page, urlparse(url).path, pdata)
+        records = link_records(pdata, is_start=False)
+        ptitle = sanitize(pdata["pageTitle"] or "")
+        if not records and (not pdata["pageTitle"] or "bread gang plus" in ptitle.lower()):
+            # Looks like the page hadn't rendered (generic site title, no
+            # link): don't remember it, so the next run reads it again.
+            LOG.warning("Post did not finish loading, will retry next run: %s", url)
+            posts_cache.pop(url, None)
+            return
+        posts_cache[url] = {"title": ptitle, "links": records,
+                            "scanned_at": now.isoformat(timespec="seconds")}
+
     for url in post_urls:
         if url in to_read:
-            check_cancel()
-            set_status(message=f"Reading post {urlparse(url).path}")
-            open_site_page(page, url, is_start=False)
-            pdata = extract_from_all_frames(page)
-            dump_debug(page, urlparse(url).path, pdata)
-            records = link_records(pdata, is_start=False)
-            ptitle = sanitize(pdata["pageTitle"] or "")
-            if not records and (not pdata["pageTitle"] or "bread gang plus" in ptitle.lower()):
-                # Looks like the page hadn't rendered (generic site title, no
-                # link): don't remember it, so the next run reads it again.
-                LOG.warning("Post did not finish loading, will retry next run: %s", url)
-                posts_cache.pop(url, None)
-                continue
-            posts_cache[url] = {"title": ptitle, "links": records,
-                                "scanned_at": now.isoformat(timespec="seconds")}
+            read_post(url)
         for rec in posts_cache.get(url, {}).get("links", []):
             merge_record(found, rec, url)
+
+    # A link seen only on the feed has no title. Its post was probably read
+    # before its link had rendered (and so remembered as having none), so read
+    # the posts without a link once more.
+    if any(f["quality"] == 0 for f in found.values()):
+        retry = [u for u in post_urls if not posts_cache.get(u, {}).get("links")]
+        LOG.info("%d link(s) on the feed have no post yet: re-reading %d post(s) without a link",
+                 sum(f["quality"] == 0 for f in found.values()), len(retry))
+        for url in retry:
+            read_post(url)
+            for rec in posts_cache.get(url, {}).get("links", []):
+                merge_record(found, rec, url)
 
     files = sum(1 for f in found.values() if f["kind"] == "file")
     LOG.info("Found %d Dropbox link(s) in %.0fs: %d file(s), %d folder(s)",
@@ -1043,6 +1058,8 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
             title = link["title"]
             if len(files) > 3:      # an archive dump: one episode per file, titled by its folder
                 title = sanitize(f.get("folder") or Path(f["name"]).stem)
+            elif not link.get("quality"):  # no title from the site, only the link's ID
+                title = sanitize(Path(f["name"]).stem)
             elif len(files) > 1:    # a multi-part episode
                 title = sanitize(f"{title} - {Path(f['name']).stem}")
             offer(fkey, len(files), order, {**link, "key": fkey, "url": f["url"], "kind": "file", "title": title,
@@ -1575,7 +1592,12 @@ def run_scan(state: dict) -> list[str]:
             if entry is None:
                 entry = state["catalog"][it["key"]] = {"key": it["key"], "found_at": now}
                 added += 1
-            for k in ("url", "title", "date", "remote_name", "folder_zip", "source", "modified_ts",
+            # Keep a title read from the site over a fallback (the Dropbox
+            # file name) from a check where the post couldn't be read.
+            quality = it.get("quality", 0)
+            if quality >= entry.get("title_quality", 0) and it.get("title"):
+                entry["title"], entry["title_quality"] = it["title"], quality
+            for k in ("url", "date", "remote_name", "folder_zip", "source", "modified_ts",
                       "size", "folder_count"):
                 if it.get(k) is not None:
                     entry[k] = it[k]
