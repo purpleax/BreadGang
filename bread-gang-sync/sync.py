@@ -3,11 +3,13 @@
 
 1. Opens the members-only page in headless Chromium, logging in to the Wix
    members area with email/password (a saved session is reused when possible).
-2. Collects every Dropbox link on that page and on the blog posts it links to.
-   On this site each episode is a post that links to a Dropbox *folder*.
+2. Collects every Dropbox and YouTube link on that page and on the blog posts
+   it links to. On this site an episode is a post that links to a Dropbox
+   folder, a Dropbox file, a YouTube video or a YouTube playlist.
 3. Opens each new Dropbox folder (public, no Dropbox login) to list the video
-   files inside it (zips included), keeps a catalog of every episode found,
-   and downloads new ones straight from Dropbox into one flat folder,
+   files inside it (zips included), and lists each YouTube playlist with
+   yt-dlp. Keeps a catalog of every episode found, and downloads new ones
+   (straight from Dropbox, or from YouTube with yt-dlp) into one flat folder,
    remembering what it has done in /state/state.json.
 
 Used two ways: by app.py (the web UI, which runs scans and downloads as jobs)
@@ -87,9 +89,10 @@ SETTINGS_SCHEMA: list[dict] = [
     dict(key="FILENAME_TEMPLATE", type="str", default="{year}-{month}-{day}-{show} - {title}", group="Files",
          label="File name", help="Fields: {year} {month} {day} {date} {show} {title}. The date is the post's publish date."),
     dict(key="DATE_SOURCE", type="choice", default="dropbox", group="Files", label="Episode date",
-         choices=[["dropbox", "When the video was added to Dropbox"], ["post", "When the post was published"]],
+         choices=[["dropbox", "When the video was added to Dropbox or YouTube"],
+                  ["post", "When the post was published"]],
          help="The Archives post (and reposts) went up long after their videos, so the Dropbox date "
-              "is the real one. Falls back to the post date if Dropbox shows none."),
+              "is the real one. Falls back to the post date if Dropbox or YouTube shows none."),
     dict(key="SHOW_NAME", type="str", default="Bread Gang Uncut", group="Files", label="Show name",
          help="Used for {show} in the file name."),
     dict(key="VIDEO_EXTS", type="str", default=".mp4,.mov,.mkv,.m4v,.avi", group="Files", label="Video file types"),
@@ -101,9 +104,11 @@ SETTINGS_SCHEMA: list[dict] = [
     dict(key="CHUNK_MB", type="int", default=32, group="Downloads", label="Piece size (MB)", min=1, max=1024),
     dict(key="FOLLOW_LINKS", type="bool", default=True, group="Advanced", label="Open each post to find its link"),
     dict(key="RECHECK_FOLDERS", type="bool", default=False, group="Advanced",
-         label="Re-open finished Dropbox folders on every check"),
+         label="Re-open finished Dropbox folders on every check",
+         help="YouTube playlists are always listed again."),
     dict(key="RESCAN_POSTS", type="bool", default=False, group="Advanced",
-         label="Re-read every post on every check", help="Normally each post is read once."),
+         label="Re-read every post on every check",
+         help="Normally a post is read on each check for its first two weeks, then left alone."),
     dict(key="DEBUG_DUMP", type="bool", default=False, group="Advanced",
          label="Save page dumps for troubleshooting", help="Written to state/debug."),
 ]
@@ -254,6 +259,11 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 
 DROPBOX_RE = re.compile(r"https?://(?:www\.)?(?:dl\.)?dropbox(?:usercontent)?\.com/[^\s\"'<>\\)]+", re.I)
+# A YouTube video or playlist link. Channel links (the site's footer has one)
+# don't match; youtube_ref() works out which of the two a match is.
+YOUTUBE_RE = re.compile(
+    r"https?://(?:(?:www\.|m\.|music\.)?youtube(?:-nocookie)?\.com/"
+    r"(?:watch\?|playlist\?|embed/|shorts/|live/|v/)|youtu\.be/)[^\s\"'<>\\)]+", re.I)
 GENERIC_LINK_TEXT = re.compile(
     r"^(download|watch|click|here|link|dropbox|play|video|open|view|get|episode|full|uncut)?[\s!.:>-]*$"
     r"|^(download|watch|click|open|view) (now|here|video|episode|link)$"
@@ -362,6 +372,59 @@ def valid_dropbox_link(url: str) -> bool:
     if len(segs) >= 2 and segs[0] == "scl":
         return len(segs) >= 4 and "rlkey=" in p.query
     return len(segs) >= 2
+
+
+_YT_ID = r"[A-Za-z0-9_-]{11}"
+
+
+def youtube_ref(url: str) -> tuple[str, str] | None:
+    """('video', id) or ('playlist', id) for a YouTube link, else None. A link
+    to one video that also names the playlist it sits in counts as the video."""
+    p = urlparse((url or "").replace("&amp;", "&"))
+    host = p.netloc.lower().removeprefix("www.").removeprefix("m.").removeprefix("music.")
+    q = dict(parse_qsl(p.query))
+    segs = [x for x in p.path.split("/") if x]
+    vid = ""
+    if host == "youtu.be":
+        vid = segs[0] if segs else ""
+    elif host in ("youtube.com", "youtube-nocookie.com"):
+        if segs[:1] == ["watch"]:
+            vid = q.get("v", "")
+        elif len(segs) >= 2 and segs[0] in ("embed", "shorts", "live", "v") and segs[1] != "videoseries":
+            vid = segs[1]
+    else:
+        return None
+    if re.fullmatch(_YT_ID, vid):
+        return "video", vid
+    plist = q.get("list", "")
+    if re.fullmatch(r"[A-Za-z0-9_-]{10,}", plist) and (segs[:1] == ["playlist"] or segs[:2] == ["embed", "videoseries"]):
+        return "playlist", plist
+    return None
+
+
+def youtube_url(kind: str, ident: str) -> str:
+    return (f"https://www.youtube.com/watch?v={ident}" if kind == "video"
+            else f"https://www.youtube.com/playlist?list={ident}")
+
+
+def link_key(url: str) -> str:
+    """Stable key for a Dropbox or YouTube link, however it was written."""
+    yt = youtube_ref(url)
+    return youtube_url(*yt) if yt else normalize_dropbox(url)
+
+
+def link_kind(url: str) -> str:
+    """'file' (one video) or 'folder' (a Dropbox folder or YouTube playlist to list)."""
+    yt = youtube_ref(url)
+    if yt:
+        return "file" if yt[0] == "video" else "folder"
+    return dropbox_kind(url)
+
+
+def valid_link(url: str) -> bool:
+    if DROPBOX_RE.match(url):
+        return valid_dropbox_link(url)
+    return youtube_ref(url) is not None
 
 
 def is_video_name(name: str) -> bool:
@@ -517,7 +580,7 @@ def do_login(page: Page) -> None:
 # --------------------------------------------------------------------------
 JS_EXTRACT = r"""
 () => {
-  const isDb = u => /(^|\/\/)(www\.|dl\.)?dropbox(usercontent)?\.com\//i.test(u || '');
+  const isDb = u => /(^|\/\/)((www\.|dl\.)?dropbox(usercontent)?\.com|(www\.|m\.|music\.)?youtube(-nocookie)?\.com|youtu\.be)\//i.test(u || '');
   const txt = el => (el && (el.innerText || el.textContent) || '').trim();
   const headingOf = el => {
     let node = el;
@@ -606,7 +669,7 @@ def extract_from_all_frames(page: Page) -> dict:
             html = frame.content()
         except Exception:
             continue
-        for m in DROPBOX_RE.finditer(html):
+        for m in list(DROPBOX_RE.finditer(html)) + list(YOUTUBE_RE.finditer(html)):
             result["links"].append({"url": m.group(0).replace("&amp;", "&"), "text": "", "heading": "", "date": ""})
     return result
 
@@ -625,9 +688,17 @@ def dump_debug(page: Page, tag: str, found: dict) -> None:
     LOG.info("Debug dump written to %s/%s.*", DEBUG_DIR, slug)
 
 
-DROPBOX_LINK_SEL = 'a[href*="dropbox.com"]'
+# A post's video link. The YouTube patterns leave out channel links, because
+# the site's footer has one on every page.
+VIDEO_LINK_SEL = ('a[href*="dropbox.com"], a[href*="youtube.com/watch"], a[href*="youtube.com/playlist"], '
+                  'a[href*="youtube.com/live"], a[href*="youtube.com/shorts"], a[href*="youtu.be/"], '
+                  'iframe[src*="youtube.com/embed"], iframe[src*="youtube-nocookie.com/embed"]')
 POST_CARD_SEL = 'a[href*="/post/"]'
 EMPTY_POST_RECHECK_SECONDS = 24 * 3600
+# A post is read again on every check while it is this new: some are edited
+# after they go up (the daily "Around the World" post gets each day's link
+# added to it, and a link can arrive after "LINK COMING SOON").
+RECENT_POST_DAYS = 14
 
 
 def open_site_page(page: Page, url: str, is_start: bool) -> None:
@@ -644,10 +715,10 @@ def open_site_page(page: Page, url: str, is_start: bool) -> None:
             pass
         page.wait_for_timeout(1500)
     else:
-        # A post's title, date and Dropbox link are all present once the link
+        # A post's title, date and video link are all present once the link
         # is attached; posts without a link (e.g. merch news) just time out.
         try:
-            page.locator(DROPBOX_LINK_SEL).first.wait_for(state="attached", timeout=20000)
+            page.locator(VIDEO_LINK_SEL).first.wait_for(state="attached", timeout=20000)
         except PWTimeout:
             pass
 
@@ -668,8 +739,8 @@ def link_records(data: dict, is_start: bool) -> list[dict]:
     page_date = parse_date(data["pageDate"])
     records = []
     for link in data["links"]:
-        if not valid_dropbox_link(link["url"]):
-            LOG.debug("Ignoring malformed Dropbox link %s", link["url"])
+        if not valid_link(link["url"]):
+            LOG.debug("Ignoring malformed or unsupported link %s", link["url"])
             continue
         text = (link.get("text") or "").strip()
         heading = (link.get("heading") or "").strip()
@@ -695,10 +766,10 @@ def link_records(data: dict, is_start: bool) -> list[dict]:
 
 
 def merge_record(found: dict[str, dict], rec: dict, source: str) -> None:
-    key = normalize_dropbox(rec["url"])
+    key = link_key(rec["url"])
     cur = found.get(key)
     if cur is None:
-        found[key] = {"key": key, "url": rec["url"], "kind": dropbox_kind(rec["url"]),
+        found[key] = {"key": key, "url": rec["url"], "kind": link_kind(rec["url"]),
                       "title": rec["title"], "quality": rec["quality"], "date": rec["date"], "source": source}
         return
     better = rec["quality"] > cur["quality"]
@@ -709,11 +780,12 @@ def merge_record(found: dict[str, dict], rec: dict, source: str) -> None:
 
 
 def scrape_site(page: Page, state: dict) -> list[dict]:
-    """Return Dropbox links found on the site: {key, url, kind, title, date, source}, in discovery order.
+    """Return Dropbox and YouTube links found on the site: {key, url, kind, title, date, source}, in discovery order.
 
-    The feed page is read every run. Posts are read once and cached in
-    state["posts"]; a cached post is only re-read when RESCAN_POSTS=1, or when
-    it had no Dropbox link and was last read more than a day ago.
+    The feed page is read every run. Posts are cached in state["posts"]; a
+    cached post is only re-read when RESCAN_POSTS=1, when it was published in
+    the last RECENT_POST_DAYS days (new posts get edited), or when it had no
+    video link and was last read more than a day ago.
     """
     posts_cache: dict = state.setdefault("posts", {})
     found: dict[str, dict] = {}
@@ -749,6 +821,9 @@ def scrape_site(page: Page, state: dict) -> list[dict]:
         cached = posts_cache.get(url)
         if RESCAN_POSTS or cached is None:
             return True
+        date = cached.get("date") or next((l["date"] for l in cached.get("links", []) if l.get("date")), None)
+        if date and (now.date() - datetime.strptime(date, "%Y-%m-%d").date()).days <= RECENT_POST_DAYS:
+            return True
         if not cached.get("links"):
             age = (now - datetime.fromisoformat(cached["scanned_at"])).total_seconds()
             return age > EMPTY_POST_RECHECK_SECONDS
@@ -770,9 +845,10 @@ def scrape_site(page: Page, state: dict) -> list[dict]:
             # Looks like the page hadn't rendered (generic site title, no
             # link): don't remember it, so the next run reads it again.
             LOG.warning("Post did not finish loading, will retry next run: %s", url)
-            posts_cache.pop(url, None)
+            if not posts_cache.get(url, {}).get("links"):  # keep what an earlier read found
+                posts_cache.pop(url, None)
             return
-        posts_cache[url] = {"title": ptitle, "links": records,
+        posts_cache[url] = {"title": ptitle, "links": records, "date": parse_date(pdata["pageDate"]),
                             "scanned_at": now.isoformat(timespec="seconds")}
 
     for url in post_urls:
@@ -794,7 +870,7 @@ def scrape_site(page: Page, state: dict) -> list[dict]:
                 merge_record(found, rec, url)
 
     files = sum(1 for f in found.values() if f["kind"] == "file")
-    LOG.info("Found %d Dropbox link(s) in %.0fs: %d file(s), %d folder(s)",
+    LOG.info("Found %d video link(s) in %.0fs: %d single video(s), %d folder(s) or playlist(s)",
              len(found), time.time() - started, files, len(found) - files)
     return list(found.values())
 
@@ -1013,6 +1089,8 @@ LISTING_VERSION = 2
 
 def folder_file_title(link: dict, name: str, folder: str | None, n_files: int) -> str:
     """Title for one video in a folder linked from a post."""
+    if youtube_ref(link.get("url") or ""):  # a playlist: every video has its own title
+        return sanitize(Path(name).stem)
     if n_files > 3:                 # an archive dump: one episode per file, titled by its folder
         return sanitize(folder or Path(name).stem)
     if not link.get("quality"):     # no title from the site, only the link's ID
@@ -1046,11 +1124,16 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
         | {k for k, c in state.get("catalog", {}).items() if c.get("duplicate_of")}
     finished = 0
     for order, link in enumerate(links):
+        youtube = youtube_ref(link["url"]) is not None
         if link["kind"] == "file":
+            if youtube:
+                check_cancel()
+                link = {**link, **youtube_video_fields(link["url"], state.get("catalog", {}).get(link["key"]))}
             offer(link["key"], 1, order, link)
             continue
         known = state["folders"].get(link["key"])
-        if known and not recheck and known.get("file_keys") \
+        # A playlist grows, and listing one is a single quick request.
+        if known and not recheck and not youtube and known.get("file_keys") \
                 and all(k in done for k in known["file_keys"]):
             # Nothing new to fetch, but the post may have been read properly
             # since (a better title), so pass its videos on from the catalog.
@@ -1068,19 +1151,24 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
                                        "folder_count": n, "folder_zip": c.get("folder_zip", False)})
             continue
         check_cancel()
-        LOG.info("Listing Dropbox folder for '%s'", link["title"])
-        set_status(message=f"Listing Dropbox folder: {link['title']}")
+        what = "YouTube playlist" if youtube else "Dropbox folder"
+        LOG.info("Listing %s for '%s'", what, link["title"])
+        set_status(message=f"Listing {what}: {link['title']}")
         try:
-            files = list_dropbox_folder(page, link["url"])
+            files = list_youtube_playlist(link["url"], state.get("catalog", {})) if youtube \
+                else list_dropbox_folder(page, link["url"])
+        except Cancelled:
+            raise
         except Exception as e:
-            LOG.error("Could not list Dropbox folder for '%s': %s", link["title"], e)
+            LOG.error("Could not list %s for '%s': %s", what, link["title"], e)
             continue
         file_keys = []
         for f in files:
-            fkey = normalize_dropbox(f["url"])
+            fkey = link_key(f["url"])
             file_keys.append(fkey)
             title = folder_file_title(link, f["name"], f.get("folder"), len(files))
             offer(fkey, len(files), order, {**link, "key": fkey, "url": f["url"], "kind": "file", "title": title,
+                                            **({"quality": 3} if youtube else {}),
                                             "folder_key": link["key"], "remote_name": f["name"],
                                             "modified_ts": f.get("modified_ts"), "size": f.get("size"),
                                             "folder_count": len(files),
@@ -1093,6 +1181,135 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
     if finished:
         LOG.info("Skipped listing %d Dropbox folder(s) whose videos are all downloaded", finished)
     return [c[1] for c in sorted(candidates.values(), key=lambda c: c[0][2])]
+
+
+# --------------------------------------------------------------------------
+# YouTube (yt-dlp)
+# --------------------------------------------------------------------------
+# YouTube videos are saved as .mkv: the best quality is usually AV1 or VP9
+# video with Opus audio, which .mp4 players handle badly.
+YOUTUBE_EXT = ".mkv"
+
+
+class _YtdlpLog:
+    """Send yt-dlp's messages to the Activity log."""
+
+    def debug(self, msg: str) -> None:
+        LOG.debug("yt-dlp: %s", msg)
+
+    info = debug
+
+    def warning(self, msg: str) -> None:
+        LOG.warning("yt-dlp: %s", msg)
+
+    def error(self, msg: str) -> None:
+        LOG.debug("yt-dlp: %s", msg)  # also raised, and logged by whoever catches it
+
+
+def _ytdlp(**opts):
+    import yt_dlp
+    base: dict = {"quiet": True, "noprogress": True, "logger": _YtdlpLog(), "socket_timeout": 30,
+                  "retries": 5, "fragment_retries": 5}
+    # yt-dlp needs a JavaScript runtime for YouTube. Playwright ships a Node
+    # binary, so the container needs nothing extra.
+    try:
+        import playwright
+        node = Path(playwright.__file__).parent / "driver" / "node"
+        if node.exists():
+            base["js_runtimes"] = {"deno": {}, "node": {"path": str(node)}}
+    except Exception:
+        pass
+    return yt_dlp.YoutubeDL({**base, **opts})
+
+
+def youtube_video_fields(url: str, known: dict | None = None) -> dict:
+    """Catalog fields for one YouTube video: its own title, when it went up and
+    its size. Looked up once; `known` is its catalog entry, if it has one.
+    Returns {} if YouTube won't show the video (private, or not out yet)."""
+    if known and known.get("remote_name") and known.get("modified_ts"):
+        return {"title": known.get("title") or sanitize(Path(known["remote_name"]).stem), "quality": 3,
+                "remote_name": known["remote_name"], "modified_ts": known["modified_ts"],
+                "size": known.get("size")}
+    try:
+        with _ytdlp(skip_download=True, noplaylist=True) as ydl:
+            info = ydl.extract_info(youtube_url(*youtube_ref(url)), download=False)
+    except Exception as e:
+        LOG.warning("Could not read YouTube video %s: %s", url, e)
+        return {}
+    title = sanitize(info.get("title") or info["id"])
+    out = {"title": title, "quality": 3, "remote_name": title + YOUTUBE_EXT}
+    ts = info.get("release_timestamp") or info.get("timestamp")
+    if ts:
+        out["modified_ts"] = int(ts)
+    if info.get("filesize_approx"):
+        out["size"] = int(info["filesize_approx"])
+    return out
+
+
+def list_youtube_playlist(url: str, catalog: dict) -> list[dict]:
+    """The videos of a YouTube playlist as [{url, name, folder, modified_ts, size}]."""
+    with _ytdlp(skip_download=True, extract_flat="in_playlist") as ydl:
+        info = ydl.extract_info(youtube_url(*youtube_ref(url)), download=False)
+    files = []
+    for e in info.get("entries") or []:
+        if not e or not re.fullmatch(_YT_ID, e.get("id") or "") \
+                or (e.get("title") or "") in ("[Private video]", "[Deleted video]"):
+            continue
+        check_cancel()
+        vurl = youtube_url("video", e["id"])
+        fields = youtube_video_fields(vurl, catalog.get(vurl))
+        name = fields.get("remote_name") or sanitize(e.get("title") or e["id"]) + YOUTUBE_EXT
+        files.append({"url": vurl, "name": name, "folder": "",
+                      "modified_ts": fields.get("modified_ts"), "size": fields.get("size")})
+    return files
+
+
+def download_youtube(item: dict) -> list[Path]:
+    """Download one YouTube video at its best quality. yt-dlp keeps its partial
+    files next to the target as ".<video id>.*", so a stopped download resumes."""
+    import yt_dlp
+    kind, vid = youtube_ref(item["url"])
+    dest = _free_name(target_path(item, YOUTUBE_EXT), item.get("taken", set()))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if item.get("size"):
+        free = shutil.disk_usage(dest.parent).free
+        needed = 2 * item["size"] + 512 * 1024 * 1024  # the two streams, then the merged file
+        if free < needed:
+            raise RuntimeError(f"not enough disk space: need about {needed/1e9:.1f} GB, {free/1e9:.1f} GB free")
+
+    def hook(d: dict) -> None:
+        if CANCEL.is_set():
+            raise yt_dlp.utils.DownloadCancelled("stopped")
+        if d.get("status") == "downloading":
+            set_status(current={"name": dest.name, "done": d.get("downloaded_bytes") or 0,
+                                "total": d.get("total_bytes") or d.get("total_bytes_estimate") or 0,
+                                "rate": d.get("speed") or 0})
+
+    LOG.info("Downloading from YouTube: %s -> %s", item["title"], dest)
+    started = time.time()
+    try:
+        with _ytdlp(format="bv*+ba/b", merge_output_format=YOUTUBE_EXT[1:], noplaylist=True,
+                    paths={"home": str(dest.parent)}, outtmpl={"default": f".{vid}.%(ext)s"},
+                    concurrent_fragment_downloads=DOWNLOAD_CONNECTIONS, progress_hooks=[hook],
+                    postprocessors=[{"key": "FFmpegVideoRemuxer", "preferedformat": YOUTUBE_EXT[1:]}]) as ydl:
+            info = ydl.extract_info(youtube_url(kind, vid), download=True)
+    except yt_dlp.utils.DownloadCancelled:
+        raise Cancelled()
+    except yt_dlp.utils.DownloadError as e:
+        if CANCEL.is_set():
+            raise Cancelled()
+        raise RuntimeError(re.sub(r"^ERROR:\s*", "", str(e)))
+    done = [Path(d["filepath"]) for d in info.get("requested_downloads") or [] if d.get("filepath")]
+    if not done or not done[0].exists():
+        raise RuntimeError("yt-dlp finished without leaving a video file")
+    final = dest.with_suffix(done[0].suffix) if done[0].suffix != dest.suffix else dest
+    done[0].replace(final)
+    for parent in (final.parent, final.parent.parent):
+        chown(parent)
+    chown(final)
+    secs = max(time.time() - started, 0.001)
+    LOG.info("Done %s in %.0fs (%.0f MB/s)", final.name, secs, final.stat().st_size / secs / 1e6)
+    return [final]
 
 
 # --------------------------------------------------------------------------
@@ -1428,6 +1645,8 @@ def unzip_episode(zpath: Path, item: dict) -> list[Path]:
 def download(item: dict) -> list[Path]:
     """Download one item. Returns the video file(s) it produced: one, or
     several when it was a zip holding more than one video."""
+    if youtube_ref(item["url"]):
+        return download_youtube(item)
     url = direct_dropbox_url(item["url"])
 
     # Probe: learn the real filename, size, type and whether ranges work.
@@ -1534,6 +1753,9 @@ def reset_episodes(state: dict, keys: list[str], delete_files: bool) -> int:
                 paths += [base.with_name(base.name + ".part"), base.with_name(base.name + ".part.chunks")]
                 if ext == ".zip":
                     paths.append(base)
+            yt = youtube_ref(item.get("url") or "")
+            if yt and output_dir().is_dir():
+                paths += list(output_dir().glob(f".{yt[1]}.*"))  # yt-dlp's partial files
             for f in paths:
                 if MEDIA_DIR in f.parents and f.is_file():
                     f.unlink()

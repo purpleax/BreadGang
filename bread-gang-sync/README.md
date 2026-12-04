@@ -2,7 +2,7 @@
 
 A Docker container with a small web UI that logs in to Bread Gang Plus, finds
 every episode on the members-only `/uncut` page, and downloads them from
-Dropbox into one folder on your NAS:
+Dropbox or YouTube into one folder on your NAS:
 
 ```
 DOWNLOAD_PATH/
@@ -15,8 +15,9 @@ DOWNLOAD_PATH/
 The date is when the video was added to Dropbox, as Dropbox shows it under
 "Modified", in your time zone (`TZ`). The Archives post and the "Hall of Fame"
 reposts went up long after their videos, so their post dates would be wrong.
-For new episodes the two dates match. Settings can switch to the post date,
-and the name pattern can be changed there too.
+For new episodes the two dates match. A YouTube video gets the date it went
+up on YouTube. Settings can switch to the post date, and the name pattern can
+be changed there too.
 
 ## The web UI
 
@@ -45,9 +46,13 @@ pick from.
 1. Headless Chromium (Playwright) opens the page. If the Wix login dialog
    appears it logs in with your email/password and saves the session, so later
    checks normally skip the login.
-2. The `/uncut` page is a blog feed with one post per episode. Each post links
-   to a Dropbox folder holding the video. New posts are opened once to read
-   that link. Posts already read are remembered in `state/state.json`.
+2. The `/uncut` page is a blog feed with one post per episode. A post links
+   to a Dropbox folder holding the video, straight to a Dropbox file, to a
+   YouTube video, or to a YouTube playlist. Each post is opened to read its
+   links and remembered in `state/state.json`. A post is read again on every
+   check for its first two weeks, because some are edited after they go up
+   (the "Around the World in 30 Days" post gets a new link each day). After
+   that it is left alone.
 3. Each Dropbox folder not fully handled yet is opened as a public Dropbox page
    (no Dropbox account needed) to list the videos inside, scrolling long
    folders and going into nested folders. "The Archives" post is one folder
@@ -63,7 +68,12 @@ pick from.
    date and size), only one is downloaded. For example, "Hall of Fame
    Medellin" reposts an Archives episode. The other copy shows as
    Duplicate, under the Skipped filter, and can still be downloaded by hand.
-6. **Zips**: Dropbox hands out a folder as a zip, and some posts link zip
+6. **YouTube**: a YouTube playlist is listed again on every check, and each
+   video in it becomes an episode named after its YouTube title. Videos are
+   downloaded with yt-dlp at the best quality YouTube offers and saved as
+   `.mkv`. A link to a single video that is also in a playlist is downloaded
+   once.
+7. **Zips**: Dropbox hands out a folder as a zip, and some posts link zip
    files. Any download that turns out to be a zip, whether by name, by type,
    or by its first bytes, is unzipped. Its video is saved under the episode's
    name, and the zip is deleted. A zip holding several videos becomes
@@ -153,6 +163,9 @@ The cookies are imported on the next check, and the session is kept in
 - **"Redirected to /paywall"**: the account has no active plan.
 - **An episode is missing**: turn on **Re-read every post** and **Re-open
   finished Dropbox folders**, check again, then turn them back off.
+- **YouTube downloads fail** while Dropbox ones work: YouTube changes often
+  and yt-dlp has to keep up. Rebuild to get the newest yt-dlp:
+  `docker compose build --no-cache && docker compose up -d`.
 - **"Dropbox folder is empty"** in Activity: the post went up before the
   video did. It's checked again every time.
 - **A folder has a video in a format that isn't picked up**: add its
