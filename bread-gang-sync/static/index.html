@@ -291,14 +291,14 @@ function renderEpisodes() {
     if (e.status === "downloaded") sub = `<div class="sub">${e.files.map(esc).join("<br>")}</div>`;
     else if (e.status === "failed") sub = `<div class="sub err">${esc(e.error)}</div>`;
     else if (e.status === "missing") sub = `<div class="sub err">The downloaded file is gone. Download it again?</div>`;
-    else if (e.status === "duplicate") sub = `<div class="sub">Same video as “${esc(e.duplicate_of)}”, so it isn't downloaded twice</div>`;
+    else if (e.status === "duplicate") sub = `<div class="sub">Same video as “${esc(e.duplicate_of)}”, ${e.duplicate_downloaded ? "which is already downloaded" : "so it isn't downloaded twice"}</div>`;
     else if (e.zip) sub = `<div class="sub">Comes as a zip; it's unzipped after download</div>`;
     if (e.status === "downloading" && cur && cur.total > 1) sub += `<div class="mini"><div style="width:${(cur.done * 100 / cur.total).toFixed(1)}%"></div></div>`;
     html += `<div class="row" data-k="${esc(e.key)}">
       <input type="checkbox" ${selected.has(e.key) ? "checked" : ""} ${selectable(e) ? "" : "disabled"} aria-label="Select">
-      <div class="date ${e.dated ? "" : "guess"}" title="${e.dated ? "Post date" : "No post date; this is when it was first found"}">${esc(e.date)}</div>
+      <div class="date ${e.dated ? "" : "guess"}" title="${e.dated ? "Post date. Video date: " + esc(e.video_date) : "No post date; this is when it was first found"}">${esc(e.date)}</div>
       <div class="title"><div class="t">${esc(e.title)}</div>${sub}</div>
-      <span class="badge ${e.status}">${LABEL[e.status] || e.status}</span></div>`;
+      <span class="badge ${e.duplicate_downloaded ? "downloaded" : e.status}">${e.duplicate_downloaded ? "Already downloaded" : LABEL[e.status] || e.status}</span></div>`;
   }
   $("#list").innerHTML = html;
   const picked = episodes.filter(e => selected.has(e.key));

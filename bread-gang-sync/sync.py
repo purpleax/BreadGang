@@ -821,6 +821,8 @@ def scrape_site(page: Page, state: dict) -> list[dict]:
         cached = posts_cache.get(url)
         if RESCAN_POSTS or cached is None:
             return True
+        if "date" not in cached:  # read by a version that only looked for Dropbox links
+            return True
         date = cached.get("date") or next((l["date"] for l in cached.get("links", []) if l.get("date")), None)
         if date and (now.date() - datetime.strptime(date, "%Y-%m-%d").date()).days <= RECENT_POST_DAYS:
             return True
@@ -1083,8 +1085,9 @@ def list_dropbox_folder(page: Page, url: str, depth: int = 0, seen: set | None =
 
 
 # Bump when listings gain a field, so folders are opened once more to fill it
-# in (1: file dates, 2: file sizes for duplicate detection).
-LISTING_VERSION = 2
+# in (1: file dates, 2: file sizes for duplicate detection, 3: each post's own
+# title, now that a video linked from two posts has an entry for each).
+LISTING_VERSION = 3
 
 
 def folder_file_title(link: dict, name: str, folder: str | None, n_files: int) -> str:
@@ -1103,20 +1106,14 @@ def folder_file_title(link: dict, name: str, folder: str | None, n_files: int) -
 def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
     """Expand folder links into file items. Folders whose files are all already
     downloaded, skipped or duplicates are not re-opened unless RECHECK_FOLDERS=1."""
-    # The same file can be reached from several links (an "archives" post
-    # linking a parent folder that holds every episode's subfolder, or the feed
-    # and the post carrying the same folder link with different query strings).
-    # Keep one item per file, preferring the folder with the fewest files
-    # (the most specific post), then the better title, then the first found.
-    candidates: dict[str, tuple[tuple[int, int, int], dict]] = {}
+    # The same file can be reached from several links; entries_per_post()
+    # turns the offers for each file into one item per post.
+    offers: dict[str, list[tuple[tuple[int, int, int], dict]]] = {}
     # Folders listed before file dates were read are opened once more for them.
     recheck = RECHECK_FOLDERS or state.get("listing_version", 0) < LISTING_VERSION
 
     def offer(key: str, n_files: int, order: int, item: dict) -> None:
-        rank = (n_files, -item.get("quality", 0), order)
-        cur = candidates.get(key)
-        if cur is None or rank < cur[0]:
-            candidates[key] = (rank, item)
+        offers.setdefault(key, []).append(((n_files, -item.get("quality", 0), order), item))
 
     # A duplicate counts as done: its other copy is the one downloaded, so a
     # folder holding one (The Archives) would otherwise be re-opened forever.
@@ -1180,7 +1177,41 @@ def resolve_folders(page: Page, links: list[dict], state: dict) -> list[dict]:
         }
     if finished:
         LOG.info("Skipped listing %d Dropbox folder(s) whose videos are all downloaded", finished)
-    return [c[1] for c in sorted(candidates.values(), key=lambda c: c[0][2])]
+    return entries_per_post(offers)
+
+
+def entries_per_post(offers: dict[str, list[tuple[tuple[int, int, int], dict]]]) -> list[dict]:
+    """One item per post for each file, so the episode list shows every post
+    in the feed. `offers` maps a file's key to (rank, item) pairs, one for
+    each link that led to it; rank is (files in the folder, -title quality,
+    discovery order), lower being better.
+
+    Within one post the best-ranked link wins (the most specific folder). When
+    several posts lead to the same file (a "Hall of Fame" post linking a video
+    that is also in The Archives), the earliest post keeps the file's own key
+    and each later post gets an entry of its own, keyed "<file key>#<post>"
+    with alias_of = <file key>. mark_duplicates() then shows those as the same
+    video instead of downloading it again."""
+    out: list[tuple[int, dict]] = []
+    feed = START_URL.rstrip("/")
+    for key, pairs in offers.items():
+        by_post: dict[str, tuple[tuple[int, int, int], dict]] = {}
+        for rank, item in pairs:
+            src = (item.get("source") or "").rstrip("/")
+            if src not in by_post or rank < by_post[src][0]:
+                by_post[src] = (rank, item)
+        # A link seen only in the feed page's HTML belongs to one of the posts.
+        posts = {s: v for s, v in by_post.items() if s != feed} or by_post
+        ranked = sorted(posts.items(), key=lambda kv: (kv[1][1].get("date") or "9999", kv[1][0]))
+        shared = {f: next((v[1][f] for _, v in ranked if v[1].get(f) is not None), None)
+                  for f in ("remote_name", "modified_ts", "size", "folder_zip", "folder_count")}
+        for n, (src, (rank, item)) in enumerate(ranked):
+            item = {**item, **{f: v for f, v in shared.items() if item.get(f) is None and v is not None}}
+            if n:
+                slug = urlparse(src).path.rstrip("/").rsplit("/", 1)[-1] or "feed"
+                item.update(key=f"{key}#{slug}", alias_of=key)
+            out.append((rank[2], item))
+    return [item for _, item in sorted(out, key=lambda x: x[0])]
 
 
 # --------------------------------------------------------------------------
@@ -1774,8 +1805,16 @@ def mark_duplicates(state: dict) -> None:
     duplicate_of = <kept key> and are left out of automatic downloads."""
     with STATE_LOCK:
         groups: dict[tuple, list[dict]] = {}
-        for c in state["catalog"].values():
-            if c.get("remote_name") and c.get("modified_ts") and c.get("size"):
+        catalog = state["catalog"]
+        for c in catalog.values():
+            if c.get("alias_of") in catalog:
+                # Another post's link to the very same file: a duplicate of
+                # it, unless this is the copy that was downloaded.
+                if c["key"] in state["items"] and c["alias_of"] not in state["items"]:
+                    c.pop("duplicate_of", None)
+                else:
+                    c["duplicate_of"] = c["alias_of"]
+            elif c.get("remote_name") and c.get("modified_ts") and c.get("size"):
                 sig = (" ".join(c["remote_name"].lower().split()), c["modified_ts"], c["size"])
                 groups.setdefault(sig, []).append(c)
             else:
@@ -1838,7 +1877,7 @@ def run_scan(state: dict) -> list[str]:
             if quality >= entry.get("title_quality", 0) and it.get("title"):
                 entry["title"], entry["title_quality"] = it["title"], quality
             for k in ("url", "date", "remote_name", "folder_zip", "source", "modified_ts",
-                      "size", "folder_count"):
+                      "size", "folder_count", "alias_of"):
                 if it.get(k) is not None:
                     entry[k] = it[k]
             if it["key"] in order:

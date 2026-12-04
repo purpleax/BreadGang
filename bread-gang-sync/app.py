@@ -221,16 +221,20 @@ class Engine:
                 else:
                     st = "new"
                 out.append({
-                    "key": key, "title": c.get("title") or "?", "date": sync.episode_date(c),
+                    "key": key, "title": c.get("title") or "?", "date": c.get("date") or sync.episode_date(c),
+                    "video_date": sync.episode_date(c),
                     "dated": bool(c.get("date")), "status": st, "source": c.get("source"),
                     "files": [Path(f).name for f in files],
                     "zip": bool(c.get("folder_zip") or (c.get("remote_name") or "").lower().endswith(".zip")),
                     "error": (errors.get(key) or {}).get("message", "") if st == "failed" else "",
                     "duplicate_of": (self.state["catalog"].get(c.get("duplicate_of")) or {}).get("title", "")
                     if st == "duplicate" else "",
+                    "duplicate_downloaded": st == "duplicate" and c.get("duplicate_of") in self.state["items"],
                     "found_at": c.get("found_at"), "order": c.get("order", 0),
                 })
-        out.sort(key=lambda e: (e["date"], e["order"], e["title"]), reverse=True)
+        # In the order of the site's feed: by post date, then (for a post with
+        # many videos) by each video's own date.
+        out.sort(key=lambda e: (e["date"], e["video_date"], e["order"], e["title"]), reverse=True)
         return out
 
 

@@ -23,9 +23,9 @@ be changed there too.
 
 Open `http://<nas-address>:8080`.
 
-- **Episodes**: every episode found on the site, newest first, with its
-  status: New, Queued, Downloading, Downloaded, Skipped, Duplicate, Failed,
-  or File missing. Tick episodes and press **Download**, or **Skip** the ones you
+- **Episodes**: every video of every post, in the order of the site's feed
+  (newest post first), with its status: New, Queued, Downloading, Downloaded,
+  Skipped, Duplicate, Already downloaded, Failed, or File missing. Tick episodes and press **Download**, or **Skip** the ones you
   never want, so automatic downloads leave them alone. **Reset** makes a
   downloaded episode look never downloaded. You can keep its file, which a
   later download replaces, or delete it. **Check now** looks at
@@ -64,10 +64,13 @@ pick from.
    Finished pieces are recorded next to the `.part` file, so a stopped or
    interrupted download resumes. A download is refused up front if the disk
    lacks room.
-5. **Duplicates**: when two posts lead to the same Dropbox file (same name,
-   date and size), only one is downloaded. For example, "Hall of Fame
-   Medellin" reposts an Archives episode. The other copy shows as
-   Duplicate, under the Skipped filter, and can still be downloaded by hand.
+5. **Duplicates**: when two posts lead to the same video (the same Dropbox
+   link, or a file with the same name, date and size), each post still gets
+   its own entry in the list, but only one is downloaded. For example, "Hall
+   of Fame: Bangkok" links a video that is also in The Archives. The earlier
+   post's entry is the one downloaded. The later one shows as Already
+   downloaded (or Duplicate until then), under the Skipped filter, and can
+   still be downloaded by hand.
 6. **YouTube**: a YouTube playlist is listed again on every check, and each
    video in it becomes an episode named after its YouTube title. Videos are
    downloaded with yt-dlp at the best quality YouTube offers and saved as
